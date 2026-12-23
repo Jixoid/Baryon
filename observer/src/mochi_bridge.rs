@@ -31,6 +31,12 @@ pub enum MochiRenderEvent {
 		width: u32,
 		height: u32,
 	},
+	SecondaryExportedTarget {
+		handle: NimbusExternalMemoryHandle,
+		allocation_size: u64,
+		width: u32,
+		height: u32,
+	},
 }
 
 #[derive(Hash, Eq, PartialEq, Clone, Copy)]
@@ -50,6 +56,9 @@ pub struct MochiGpuContext {
 	depth_view: Option<Box<dyn mochi_rhi::View2>>,
 	depth_image: Option<Box<dyn mochi_rhi::Image2>>,
 	export_image: Option<Box<dyn ExportableTarget>>,
+	secondary_depth_view: Option<Box<dyn mochi_rhi::View2>>,
+	secondary_depth_image: Option<Box<dyn mochi_rhi::Image2>>,
+	secondary_export_image: Option<Box<dyn ExportableTarget>>,
 	scene: Scene,
 	rendering: RenderingSystem,
 	uploader: Arc<dyn MochiUploader>,
@@ -103,6 +112,9 @@ impl MochiGpuContext {
 			depth_view: None,
 			depth_image: None,
 			export_image: None,
+			secondary_depth_view: None,
+			secondary_depth_image: None,
+			secondary_export_image: None,
 			scene: Scene::new(),
 			rendering,
 			uploader,
@@ -149,6 +161,43 @@ impl MochiGpuContext {
 		Ok((handle, alloc_size))
 	}
 
+	pub fn recreate_secondary_export_target(
+		&mut self,
+		width: u32,
+		height: u32,
+	) -> Result<(NimbusExternalMemoryHandle, u64), String> {
+		self.device.wait_idle();
+		self.secondary_export_image = None;
+		self.secondary_depth_view = None;
+		self.secondary_depth_image = None;
+
+		let export_img = self
+			.device
+			.create_exportable_target(width, height, MochiFormat::V4Norm8U)
+			.map_err(|e| format!("{e}"))?;
+
+		let depth_img = Image2Builder::new(width, height, MochiFormat::Depth32f)
+			.usage(ImageUsage::DepthStencilAttachment | ImageUsage::Sampled)
+			.build(self.alloc.as_ref());
+		let depth_view = View2Builder::new(depth_img.as_ref(), MochiFormat::Depth32f).build(self.alloc.as_ref());
+
+		let handle = match export_img.export_handle().map_err(|e| format!("{e}"))? {
+			#[cfg(unix)]
+			MochiExternalMemoryHandle::OpaqueFd(fd) => NimbusExternalMemoryHandle::OpaqueFd(fd),
+			#[cfg(windows)]
+			MochiExternalMemoryHandle::OpaqueWin32(h) => NimbusExternalMemoryHandle::OpaqueWin32(h),
+			#[allow(unreachable_patterns)]
+			_ => return Err("Unsupported external memory handle for this platform".to_owned()),
+		};
+		let alloc_size = export_img.allocation_size();
+
+		self.secondary_export_image = Some(export_img);
+		self.secondary_depth_image = Some(depth_img);
+		self.secondary_depth_view = Some(depth_view);
+
+		Ok((handle, alloc_size))
+	}
+
 	#[allow(clippy::too_many_arguments)]
 	pub fn render_frame(
 		&mut self,
@@ -156,6 +205,7 @@ impl MochiGpuContext {
 		frame: &RenderFrameData,
 		opts: DebugRenderOptions,
 		is_dark: bool,
+		view_mode: i32,
 		width: u32,
 		height: u32,
 		time: f32,
@@ -205,7 +255,9 @@ impl MochiGpuContext {
 			}
 		}
 
-		populate_debug_overlays(frame, opts, &mut debug);
+		// Ghost wireframe overlay ONLY in Ghost mode (1); disabled in Single (0) and Split (2).
+		let show_ghost = view_mode == 1;
+		populate_debug_overlays(frame, opts, show_ghost, &mut debug);
 		*self.rendering.debug_draw_mut() = debug;
 
 		let rotation = Quat::from_axis_angle(Vec3::new(0.0, 1.0, 0.0), Rad { rad: cam.yaw })
@@ -221,6 +273,131 @@ impl MochiGpuContext {
 			Vec4::new(0.067, 0.082, 0.118, 1.0)
 		} else {
 			Vec4::new(0.84, 0.87, 0.92, 1.0)
+		};
+
+		let camera = CameraComponent {
+			fov_deg: cam.fov_y.to_degrees(),
+			near: 0.1,
+			far: 300.0,
+			is_active: true,
+			clear_color,
+		};
+
+		self.rendering.render_to_target(
+			self.cmdmng.as_ref(),
+			self.device.as_ref(),
+			self.alloc.as_ref(),
+			self.uploader.as_ref(),
+			render_target.as_ref(),
+			width,
+			height,
+			&self.scene,
+			&cam_transform,
+			&camera,
+			time,
+			dt,
+		);
+
+		Ok(())
+	}
+
+	/// Renders the secondary engine plugin's bodies into the right-hand split viewport target
+	/// using solid shaded geometry with distinct cool-tinted colors sharing the same camera.
+	#[allow(clippy::too_many_arguments)]
+	pub fn render_secondary_frame(
+		&mut self,
+		cam: &OrbitCamera,
+		frame: &RenderFrameData,
+		opts: DebugRenderOptions,
+		is_dark: bool,
+		width: u32,
+		height: u32,
+		time: f32,
+		dt: f32,
+	) -> Result<(), String> {
+		let (Some(export_img), Some(depth_img), Some(depth_view)) = (
+			&self.secondary_export_image,
+			&self.secondary_depth_image,
+			&self.secondary_depth_view,
+		) else {
+			return Ok(());
+		};
+
+		let render_target = export_img
+			.as_render_target(depth_img.as_ref(), depth_view.as_ref(), MochiFormat::Depth32f)
+			.map_err(|e| format!("{e}"))?;
+
+		self.scene.world_mut().clear();
+
+		self.scene.spawn((
+			TransformComponent(Transform::IDENTITY),
+			DirectionalLightComponent {
+				color: Vec3::new(0.95, 0.96, 1.0),
+				intensity: 2.3,
+				direction: Vec3::new(-0.45, -0.82, -0.35).normalize(),
+				cast_shadows: true,
+			},
+		));
+		self.scene.spawn((
+			TransformComponent(Transform::IDENTITY),
+			DirectionalLightComponent {
+				color: Vec3::new(0.75, 0.68, 1.0),
+				intensity: 0.6,
+				direction: Vec3::new(0.6, -0.4, 0.7).normalize(),
+				cast_shadows: false,
+			},
+		));
+
+		let mut debug = std::mem::take(self.rendering.debug_draw_mut());
+		debug.clear();
+		debug.draw_grid = opts.show_grid;
+
+		if opts.show_shapes {
+			for rec in &frame.ghost_bodies {
+				let rgba = secondary_body_color_rgba(rec);
+				if let Some(material) = self.get_or_create_material(rgba, rec.is_trigger) {
+					self.spawn_shape(&rec.shape, &rec.pose, material, rgba, !rec.is_trigger, &mut debug);
+				}
+			}
+		}
+
+		if opts.show_axes {
+			debug.arrow(Vec3::ZERO, Vec3::new(1.0, 0.0, 0.0), 2.5, 0.25, [0.92, 0.31, 0.33, 1.0]);
+			debug.arrow(Vec3::ZERO, Vec3::new(0.0, 1.0, 0.0), 2.5, 0.25, [0.33, 0.86, 0.41, 1.0]);
+			debug.arrow(Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0), 2.5, 0.25, [0.31, 0.59, 0.96, 1.0]);
+		}
+		if opts.show_velocities {
+			for rec in &frame.ghost_bodies {
+				if rec.body_type == BodyType::Dynamic {
+					let len = rec.linear_velocity.length();
+					if len > 0.01 {
+						let dir = to_mochi_vec3(rec.linear_velocity / len);
+						debug.arrow(
+							to_mochi_vec3(rec.pose.position),
+							dir,
+							(len * 0.25).min(8.0),
+							0.15,
+							[0.62, 0.54, 0.98, 1.0],
+						);
+					}
+				}
+			}
+		}
+		*self.rendering.debug_draw_mut() = debug;
+
+		let rotation = Quat::from_axis_angle(Vec3::new(0.0, 1.0, 0.0), Rad { rad: cam.yaw })
+			* Quat::from_axis_angle(Vec3::new(1.0, 0.0, 0.0), Rad { rad: -cam.pitch });
+		let position = to_mochi_vec3(cam.target) + rotation * Vec3::new(0.0, 0.0, cam.distance.max(0.5));
+		let cam_transform = TransformComponent(Transform {
+			translation: position,
+			rotation,
+			scale: Vec3::ONE,
+		});
+
+		let clear_color = if is_dark {
+			Vec4::new(0.075, 0.072, 0.125, 1.0)
+		} else {
+			Vec4::new(0.85, 0.85, 0.93, 1.0)
 		};
 
 		let camera = CameraComponent {
@@ -464,7 +641,24 @@ impl MochiGpuContext {
 	}
 }
 
-fn populate_debug_overlays(frame: &RenderFrameData, opts: DebugRenderOptions, debug: &mut DebugDraw) {
+fn secondary_body_color_rgba(rec: &RenderBody) -> [u8; 4] {
+	if rec.is_trigger {
+		return [110, 210, 185, 75];
+	}
+	match rec.body_type {
+		BodyType::Static => [82, 86, 108, 255],
+		BodyType::Kinematic => [212, 118, 208, 255],
+		BodyType::Dynamic => {
+			if rec.is_sleeping {
+				[92, 128, 188, 255]
+			} else {
+				[158, 126, 242, 255]
+			}
+		}
+	}
+}
+
+fn populate_debug_overlays(frame: &RenderFrameData, opts: DebugRenderOptions, show_ghost: bool, debug: &mut DebugDraw) {
 	if opts.show_axes {
 		debug.arrow(Vec3::ZERO, Vec3::new(1.0, 0.0, 0.0), 2.5, 0.25, [0.92, 0.31, 0.33, 1.0]);
 		debug.arrow(Vec3::ZERO, Vec3::new(0.0, 1.0, 0.0), 2.5, 0.25, [0.33, 0.86, 0.41, 1.0]);
@@ -508,17 +702,44 @@ fn populate_debug_overlays(frame: &RenderFrameData, opts: DebugRenderOptions, de
 		}
 	}
 
-	if opts.show_contacts {
+	if opts.show_contacts || opts.show_normals {
 		for cp in &frame.contacts {
 			let pos = to_mochi_vec3(cp.position);
-			let norm = to_mochi_vec3(cp.normal);
-			debug.wire_sphere(pos, 0.045, [1.0, 0.27, 0.29, 1.0]);
-			debug.arrow(pos, norm, 0.45, 0.10, [1.0, 0.41, 0.41, 1.0]);
+			if opts.show_contacts {
+				debug.wire_sphere(pos, 0.045, [1.0, 0.27, 0.29, 1.0]);
+			}
+			if opts.show_normals {
+				let norm = to_mochi_vec3(cp.normal);
+				debug.arrow(pos, norm, 0.45, 0.10, [1.0, 0.41, 0.41, 1.0]);
+			}
 		}
 	}
 
 	if opts.show_vehicle_debug {
 		draw_vehicle_wheels(debug, &frame.vehicle_wheels);
+	}
+
+	if show_ghost && !frame.ghost_bodies.is_empty() {
+		let ghost_col = [0.62, 0.54, 0.98, 0.85];
+		for body in &frame.ghost_bodies {
+			let center = to_mochi_vec3(body.pose.position);
+			match &body.shape {
+				Shape::Sphere { radius } => debug.wire_sphere(center, *radius, ghost_col),
+				Shape::Box { half_extents } => {
+					let q = body.pose.orientation;
+					let rot = Quat::new(q.x, q.y, q.z, q.w);
+					debug.wire_box(center, to_mochi_vec3(*half_extents), rot, ghost_col);
+				}
+				_ => {
+					debug.wire_box(
+						to_mochi_vec3(body.world_aabb.center()),
+						to_mochi_vec3(body.world_aabb.half_extents()),
+						Quat::IDENTITY,
+						ghost_col,
+					);
+				}
+			}
+		}
 	}
 }
 

@@ -8,7 +8,7 @@ use nimbus::core::{
 	PropertyCtx, PropertyError, PropertyValue, Widget,
 };
 use nimbus::math::{Color, Rect, Vec2};
-use nimbus::render2d::{Canvas2D, RectShape};
+use nimbus::render2d::{Canvas2D, Font, FontManager, RectShape, TextShape};
 use nimbus::rhi::{CommandManager, Device, ExternalMemoryHandle, Format, ImportedTexture};
 use nimbus::theme::MonetRole;
 use std::cell::Cell;
@@ -22,6 +22,8 @@ pub struct ViewportShared {
 	pub opts: DebugRenderOptions,
 	pub is_dark: bool,
 	pub follow_vehicle: bool,
+	/// 0 = Single, 1 = Ghost overlay, 2 = Split side-by-side.
+	pub view_mode: i32,
 }
 
 impl Default for ViewportShared {
@@ -33,6 +35,7 @@ impl Default for ViewportShared {
 			opts: DebugRenderOptions::default(),
 			is_dark: true,
 			follow_vehicle: true,
+			view_mode: 0,
 		}
 	}
 }
@@ -89,6 +92,10 @@ pub struct ObserverViewportWidget {
 	render_signal: Arc<RenderSignal>,
 	pub mochi_tex: MochiViewportTexture,
 	pub texture_id: Option<u32>,
+	pub secondary_tex: MochiViewportTexture,
+	pub secondary_tex_id: Option<u32>,
+	pub split_active: bool,
+	pub secondary_label: String,
 	corner_radius: f32,
 	border_width: f32,
 	shadow_blur: f32,
@@ -105,6 +112,10 @@ impl ObserverViewportWidget {
 			render_signal,
 			mochi_tex: MochiViewportTexture::default(),
 			texture_id: None,
+			secondary_tex: MochiViewportTexture::default(),
+			secondary_tex_id: None,
+			split_active: false,
+			secondary_label: String::new(),
 			corner_radius: 16.0,
 			border_width: 1.5,
 			shadow_blur: 8.0,
@@ -149,7 +160,63 @@ impl Widget for ObserverViewportWidget {
 		let monet = &ctx.theme.monet;
 		let border_col = monet[MonetRole::SurfaceOutline];
 
-		if let Some(tex_id) = self.texture_id {
+		if self.split_active
+			&& let (Some(left_tex), Some(right_tex)) = (self.texture_id, self.secondary_tex_id)
+		{
+			let bx = ctx.bounds.x();
+			let by = ctx.bounds.y();
+			let bw = ctx.bounds.width();
+			let bh = ctx.bounds.height();
+			let half_w = bw * 0.5;
+			let left_rect = Rect::new(bx, by, half_w, bh);
+			let right_rect = Rect::new(bx + half_w, by, bw - half_w, bh);
+
+			canvas.draw(RectShape::new(left_rect, Color::WHITE).texture(left_tex));
+			canvas.draw(RectShape::new(right_rect, Color::WHITE).texture(right_tex));
+
+			// Outer border
+			if self.border_width > 0.0 {
+				canvas.draw(
+					RectShape::new(ctx.bounds, Color::TRANSPARENT)
+						.radius(self.corner_radius)
+						.border(border_col, self.border_width),
+				);
+			}
+
+			// Crisp vertical divider line between left and right halves
+			let divider_w = 2.0_f32;
+			canvas.draw(RectShape::new(
+				Rect::new(bx + half_w - divider_w * 0.5, by, divider_w, bh),
+				monet[MonetRole::Primary],
+			));
+
+			// Small corner labels ("Baryon" left, dynamic plugin name right)
+			let fface = FontManager::default_font();
+			let font_size = 11.5_f32;
+			let pill_bg = Color::new(0.06, 0.08, 0.12, 0.78);
+			let pill_fg = Color::new(0.95, 0.96, 0.99, 1.0);
+			let right_label = if self.secondary_label.is_empty() {
+				"Plugin"
+			} else {
+				self.secondary_label.as_str()
+			};
+			for (label, origin_x) in [("Baryon", bx + 10.0), (right_label, bx + half_w + 10.0)] {
+				let (tw, _) = canvas.measure_text(label, font_size);
+				let pill = Rect::new(origin_x, by + 10.0, tw + 16.0, 22.0);
+				canvas.draw(
+					RectShape::new(pill, pill_bg)
+						.radius(6.0)
+						.border(border_col, 0.75),
+				);
+				canvas.draw(TextShape::new(
+					label,
+					Font::new(fface, font_size),
+					font_size,
+					Vec2::new(origin_x + 8.0, by + 14.0),
+					pill_fg,
+				));
+			}
+		} else if let Some(tex_id) = self.texture_id {
 			let mut shape = RectShape::new(ctx.bounds, Color::WHITE)
 				.radius(self.corner_radius)
 				.texture(tex_id);

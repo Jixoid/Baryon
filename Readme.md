@@ -25,6 +25,8 @@ Rendered directly with Baryon Observer's 3D viewport (`cargo test --manifest-pat
 | **Spiral Domino Cascade** | **Dense Box Pile (Sleep & NGS Stability)** |
 | ![Spiral Domino Cascade](docs/assets/spiral_domino_cascade.png) | ![Dense Box Pile](docs/assets/dense_box_pile_1000.png) |
 
+> *Note: The 4th screenshot (`docs/assets/dense_box_pile_1000.png`) was rendered prior to the scene cleanup; the `#[ignore]` doc screenshot target now renders `DynamicRain2000`.*
+
 ---
 
 ## Verified Capabilities
@@ -48,7 +50,9 @@ Core physical properties verified by [`tests/showcase_accuracy.rs`](tests/showca
 │   ├── baryon_math/            # Custom Vec2/Vec3/Vec4, Quat, Mat3/Mat4, Pose, Aabb, Ray, Plane
 │   ├── baryon_core/            # Generational handles, SimulationSettings, LockAxis, CollisionFilter
 │   ├── baryon_collision/       # 10 shapes, SAH BVH StaticMesh, DynamicBvh, GJK/EPA, SAT, queries
-│   └── baryon_dynamics/        # SoA BodyStorage, PhysicsWorld, 7 joint types, CCD, NGS + PCG solver
+│   ├── baryon_dynamics/        # SoA BodyStorage, PhysicsWorld, 7 joint types, CCD, NGS + PCG solver
+│   ├── baryon_scenes/          # Shared re-indexed 34-scene library (0..=31, 32: ConvexVsMesh, 33: RagdollPile)
+│   └── baryon_bench_cli/       # Headless autonomous `baryon-bench` CLI runner
 ├── tests/                      # Root integration, boundary, scenario, and showcase accuracy tests
 ├── examples/                   # Runnable examples (hello_stack, joints_pendulum, queries_and_hooks)
 ├── xtask/                      # CI runner (license, fmt, clippy, test, doc, observer)
@@ -123,12 +127,35 @@ cargo run --example joints_pendulum
 cargo run --example queries_and_hooks
 ```
 
+### Benchmarking & Determinism (`baryon-bench`)
+
+Baryon ships a headless autonomous multi-scene benchmark runner (`crates/baryon_bench_cli/`) that compares Baryon against Observer ABI v1 plugins and verifies determinism:
+
+```bash
+cargo run --release -p baryon_bench_cli -- \
+  --suite <all|core> \
+  --scenes <list> \
+  --threads <1,4,max> \
+  --frames <N> \
+  --check-determinism \
+  --plugin <path> \
+  --out <path.json>
+```
+
+Latest verified engineering milestones:
+- **Bit-exact cross-thread determinism (`1T == 4T == 12T`)** verified via 64-bit FNV-1a state hashes (unified constraint coloring threshold in `island_velocity.rs`).
+- **Sleeping optimizations:** `Pyramid15x15` full sleep at `f54` (~27x faster average step, `2.081 ms -> 0.077 ms`), and `TallTower25` CCD wake-loop fix (`wake_sleeping_ccd_targets` iterating only over `ccd_candidates`).
+- **34-scene suite:** rigid-body stress & accuracy (`0..=5`), joints & constraints (`6..=10`), kinematic/static interactions (`11..=14`), visual showcases (`15..=17`), feature demos (`18..=31`), plus `ConvexVsMesh` (`32`) and `RagdollPile` (`33`).
+
 ### Launch Baryon Observer (3D Visual Debugger)
 Observer runs Nimbus UI, Baryon simulation, and 3D software rasterization on three decoupled threads:
 
 ```bash
 cargo run --manifest-path observer/Cargo.toml --release
 ```
+
+- **View Modes:** `Single`, `Ghost` (wireframe overlay), and side-by-side **`Split`** view (synced camera, solid shaded secondary plugin via ABI v1, vertical divider, dynamic engine labels).
+- **Scene Driving & Fracture Events:** Drives scripted kinematic scenes (`step_scene_kinematics`) and enables contact impulse events for Voronoi fracture scenes (`VoronoiFracture` / `GlassBulletFracture`).
 
 Camera controls:
 - **Left-drag:** Orbit

@@ -11,6 +11,8 @@ members = [
 "crates/baryon_core",
 "crates/baryon_collision",
 "crates/baryon_dynamics",
+"crates/baryon_scenes",
+"crates/baryon_bench_cli",
 "xtask",
 ]
 exclude = [
@@ -51,6 +53,7 @@ baryon_math = { path = "crates/baryon_math" }
 baryon_core = { path = "crates/baryon_core" }
 baryon_collision = { path = "crates/baryon_collision" }
 baryon_dynamics = { path = "crates/baryon_dynamics" }
+baryon_scenes = { path = "crates/baryon_scenes" }
 
 [features]
 default = ["parallel", "wide_simd"]
@@ -78,30 +81,42 @@ criterion.workspace = true
 
 [[bench]]
 name = "bench_parallel_thresholds"
+path = "benchmarks/micro/bench_parallel_thresholds.rs"
 harness = false
 
 [[bench]]
 name = "bench_broadphase"
+path = "benchmarks/micro/bench_broadphase.rs"
 harness = false
 
 [[bench]]
 name = "bench_solver"
+path = "benchmarks/micro/bench_solver.rs"
 harness = false
 
 [[bench]]
 name = "bench_integrator"
+path = "benchmarks/micro/bench_integrator.rs"
 harness = false
 
 [[bench]]
 name = "bench_island"
+path = "benchmarks/micro/bench_island.rs"
 harness = false
 
 [[bench]]
 name = "bench_gjk_epa"
+path = "benchmarks/micro/bench_gjk_epa.rs"
 harness = false
 
 [[bench]]
 name = "perf_matrix"
+path = "benchmarks/macro/perf_matrix.rs"
+harness = false
+
+[[bench]]
+name = "scaling_scenarios"
+path = "benchmarks/macro/scaling_scenarios.rs"
 harness = false
 
 [lints]

@@ -1,17 +1,19 @@
 // Copyright (C) 2025-2026 Kerim Aslan
 // SPDX-License-Identifier: GPL-3.0-only
 
+use crate::backend::{BaryonBackend, DynamicPluginBackend, PhysicsBackend, discover_plugin_paths};
 use crate::render_worker::RenderSignal;
 use crate::renderer::{RenderFrameData, SlicedMeshMap};
-use crate::scenes::{KccRig, SceneKind, load_scene_full};
+use crate::scenes::{KccRig, SceneKind, step_scene_kinematics};
 use baryon::math::{Aabb, Plane, Pose, Quat, Vec3};
 use baryon::{
 	BodyDesc, BodyHandle, BodyType, BuoyancyFluid, CollisionEvent, ExplosionDesc, FieldRegion, ForceFalloff,
 	FractureOptions, GravityZoneDesc, PhysicsWorld, RadialForceFieldDesc, RaycastVehicle, Shape, SimulationSettings,
-	SliceOptions, VehicleControl, VoronoiPattern, WheelCastMode, WindFieldDesc, WorldSnapshot,
+	SliceOptions, StepProfile, VehicleControl, VoronoiPattern, WheelCastMode, WindFieldDesc, WorldSnapshot,
 };
 use nimbus::ui::ToastKind;
 use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -34,11 +36,90 @@ impl CommandSender {
 	}
 }
 
+const REWIND_CAPACITY: usize = 300;
+const REWIND_MAX_BODIES: usize = 250;
+
+struct RewindEntry {
+	step: u64,
+	snapshot: WorldSnapshot,
+	sliced_meshes: SlicedMeshMap,
+}
+
+struct RewindBuffer {
+	entries: VecDeque<RewindEntry>,
+	cursor: usize,
+	capacity: usize,
+}
+
+impl RewindBuffer {
+	fn new(capacity: usize) -> Self {
+		Self {
+			entries: VecDeque::with_capacity(capacity),
+			cursor: 0,
+			capacity,
+		}
+	}
+
+	fn clear(&mut self) {
+		self.entries.clear();
+		self.cursor = 0;
+	}
+
+	fn push(&mut self, world: &PhysicsWorld, step: u64, sliced_meshes: &SlicedMeshMap) {
+		if world.body_count() > REWIND_MAX_BODIES {
+			return;
+		}
+		// Truncate any future branch when stepping forward after scrubbing back.
+		if !self.entries.is_empty() && self.cursor + 1 < self.entries.len() {
+			self.entries.truncate(self.cursor + 1);
+		}
+		if self.entries.len() >= self.capacity {
+			self.entries.pop_front();
+		}
+		self.entries.push_back(RewindEntry {
+			step,
+			snapshot: world.save_snapshot(),
+			sliced_meshes: sliced_meshes.clone(),
+		});
+		self.cursor = self.entries.len().saturating_sub(1);
+	}
+
+	fn len(&self) -> usize {
+		self.entries.len()
+	}
+
+	fn cursor(&self) -> usize {
+		self.cursor
+	}
+
+	fn seek(&mut self, idx: usize) -> Option<&RewindEntry> {
+		if self.entries.is_empty() {
+			return None;
+		}
+		let clamped = idx.min(self.entries.len() - 1);
+		self.cursor = clamped;
+		self.entries.get(clamped)
+	}
+
+	fn step_back(&mut self) -> Option<&RewindEntry> {
+		if self.entries.is_empty() || self.cursor == 0 {
+			return None;
+		}
+		self.cursor -= 1;
+		self.entries.get(self.cursor)
+	}
+}
+
 pub enum PhysicsCommand {
 	TogglePause,
 	SingleStep,
+	StepBack,
+	ScrubToIndex(usize),
 	ResetScene,
 	SelectScene(SceneKind),
+	LoadPlugin(PathBuf),
+	UnloadPlugin,
+	SetViewMode(i32),
 	SaveSnapshot,
 	LoadSnapshot,
 	DropBox,
@@ -68,6 +149,8 @@ pub enum UiNotice {
 		scene: SceneKind,
 	},
 	PauseChanged(bool),
+	PluginLoaded(String),
+	PluginUnloaded,
 	Toast {
 		title: String,
 		message: String,
@@ -323,7 +406,7 @@ fn step_kcc_rig(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn step_physics_world(
+fn step_physics_fixed_one(
 	world: &mut PhysicsWorld,
 	current_scene: SceneKind,
 	active_vehicle: &mut Option<RaycastVehicle>,
@@ -332,9 +415,8 @@ fn step_physics_world(
 	manual_control: VehicleControl,
 	sliced_meshes: &mut SlicedMeshMap,
 	step_counter: &mut u64,
-	pre_step_accum: &mut f32,
 	event_log: &mut VecDeque<String>,
-	dt: f32,
+	fixed_dt: f32,
 ) {
 	if matches!(
 		current_scene,
@@ -348,37 +430,40 @@ fn step_physics_world(
 			| SceneKind::KccPushAndCorner
 			| SceneKind::KccCrouchTunnel
 	) {
-		*pre_step_accum += dt;
-		let fixed_dt = world.settings().fixed_time_step;
-		let mut sub_left = world.settings().max_sub_steps;
-		while *pre_step_accum >= fixed_dt && sub_left > 0 {
-			sub_left -= 1;
-			*pre_step_accum -= fixed_dt;
-			apply_scene_pre_step(world, current_scene, *step_counter, event_log);
-			if let Some(veh) = active_vehicle.as_mut() {
-				let ctrl = if vehicle_autopilot {
-					compute_vehicle_autopilot(current_scene, *step_counter, veh)
-				} else {
-					manual_control
-				};
-				veh.set_control(ctrl);
-				let _ = veh.step(world, fixed_dt);
-			}
-			if let Some(rig) = active_kcc.as_mut() {
-				step_kcc_rig(world, current_scene, rig, *step_counter, fixed_dt, event_log);
-			}
-			world.step(fixed_dt);
-			*step_counter += 1;
+		apply_scene_pre_step(world, current_scene, *step_counter, event_log);
+		if let Some(veh) = active_vehicle.as_mut() {
+			let ctrl = if vehicle_autopilot {
+				compute_vehicle_autopilot(current_scene, *step_counter, veh)
+			} else {
+				manual_control
+			};
+			veh.set_control(ctrl);
+			let _ = veh.step(world, fixed_dt);
 		}
-		if sub_left == 0 {
-			*pre_step_accum = 0.0;
+		if let Some(rig) = active_kcc.as_mut() {
+			step_kcc_rig(world, current_scene, rig, *step_counter, fixed_dt, event_log);
 		}
-		return;
 	}
 
-	world.step(dt);
+	step_scene_kinematics(world, current_scene, *step_counter as f32 * fixed_dt, fixed_dt);
+	world.step(fixed_dt);
 	*step_counter += 1;
 	let sc = *step_counter;
+
+	if matches!(
+		current_scene,
+		SceneKind::BuoyancyPool
+			| SceneKind::BuoyancyRiverCurrent
+			| SceneKind::ForceFieldsShowcase
+			| SceneKind::VehicleTestTrack
+			| SceneKind::VehicleTerrainSlope
+			| SceneKind::KccStairsAndRamp
+			| SceneKind::KccMovingPlatform
+			| SceneKind::KccPushAndCorner
+			| SceneKind::KccCrouchTunnel
+	) {
+		return;
+	}
 
 	let events: Vec<String> = world
 		.last_collision_events()
@@ -473,6 +558,13 @@ fn step_physics_world(
 	}
 }
 
+fn sync_contact_impulse_events(world: &mut PhysicsWorld, scene: SceneKind) {
+	world.set_contact_impulse_events_enabled(matches!(
+		scene,
+		SceneKind::VoronoiFracture | SceneKind::GlassBulletFracture
+	));
+}
+
 fn apply_initial_bullet_speed(world: &mut PhysicsWorld, scene: SceneKind, bullet_speed: f32) {
 	if scene != SceneKind::GlassBulletFracture {
 		return;
@@ -500,9 +592,12 @@ pub fn spawn_physics_thread(
 	thread::Builder::new()
 		.name("baryon-observer-sim".to_owned())
 		.spawn(move || {
-			let mut world = PhysicsWorld::new();
-			let mut current_scene = SceneKind::BoxStacking;
-			let (mut active_vehicle, mut active_kcc) = load_scene_full(&mut world, current_scene);
+			let mut backend = BaryonBackend::new();
+			let mut secondary_backend: Option<Box<dyn PhysicsBackend>> = None;
+			let mut secondary_profile: Option<StepProfile> = None;
+			let mut current_scene = SceneKind::MassRatioStack100to1;
+			let (mut active_vehicle, mut active_kcc) = backend.load_scene_full(current_scene);
+			sync_contact_impulse_events(backend.world_mut(), current_scene);
 			let mut vehicle_autopilot = true;
 			let mut manual_vehicle_control = VehicleControl::default();
 
@@ -515,24 +610,49 @@ pub fn spawn_physics_thread(
 			let mut fracture_counter = 0_u64;
 			let mut event_log: VecDeque<String> = VecDeque::with_capacity(32);
 			let mut step_counter = 0_u64;
-			let mut pre_step_accum = 0.0_f32;
+			let mut sim_accum = 0.0_f32;
+			let mut rewind_buf = RewindBuffer::new(REWIND_CAPACITY);
 			push_event_log(&mut event_log, format!("Loaded: {}", current_scene.name()));
+			let mut startup_plugin_name: Option<String> = None;
+			for plugin_path in discover_plugin_paths(Path::new("plugins")) {
+				match DynamicPluginBackend::load(&plugin_path) {
+					Ok(mut plugin) => {
+						let eng_name = plugin.name().to_owned();
+						plugin.load_scene(current_scene);
+						push_event_log(
+							&mut event_log,
+							format!("Loaded engine plugin: {eng_name} ({})", plugin_path.display()),
+						);
+						secondary_backend = Some(Box::new(plugin));
+						startup_plugin_name = Some(eng_name);
+						break;
+					}
+					Err(err) => push_event_log(&mut event_log, format!("Plugin skipped: {err}")),
+				}
+			}
+			rewind_buf.push(backend.world(), step_counter, &sliced_meshes);
 
 			let send_notice = |notice: UiNotice| {
 				let _ = ui_tx.send(notice);
 				wake_ui();
 			};
+			if let Some(eng_name) = startup_plugin_name {
+				send_notice(UiNotice::PluginLoaded(eng_name));
+			}
 
-			let publish = |w: &PhysicsWorld,
+			let publish = |b: &BaryonBackend,
+			               sec: Option<&dyn PhysicsBackend>,
+			               sec_prof: Option<StepProfile>,
 			               meshes: &SlicedMeshMap,
 			               sc: u64,
 			               is_paused: bool,
 			               log: &VecDeque<String>,
 			               veh: Option<&RaycastVehicle>,
 			               kcc: Option<&KccRig>,
-			               autopilot: bool| {
+			               autopilot: bool,
+			               rewind: &RewindBuffer| {
 				let mut frame = RenderFrameData::from_world_with_vehicle(
-					w,
+					b.world(),
 					meshes,
 					sc,
 					is_paused,
@@ -543,6 +663,14 @@ pub fn spawn_physics_thread(
 				if let Some(rig) = kcc {
 					frame.attach_kcc(&rig.controller);
 				}
+				if let Some(sec_engine) = sec {
+					frame.attach_comparison(
+						sec_engine.extract_bodies(),
+						sec_prof,
+						Some(sec_engine.name().to_owned()),
+					);
+				}
+				frame.attach_timeline(rewind.cursor(), rewind.len());
 				let snap = Arc::new(frame);
 				if let Ok(mut guard) = latest_frame.lock() {
 					*guard = snap;
@@ -552,11 +680,13 @@ pub fn spawn_physics_thread(
 			};
 
 			send_notice(UiNotice::SyncSettings {
-				settings: *world.settings(),
+				settings: *backend.world().settings(),
 				scene: current_scene,
 			});
 			publish(
-				&world,
+				&backend,
+				secondary_backend.as_deref(),
+				secondary_profile,
 				&sliced_meshes,
 				step_counter,
 				paused,
@@ -564,6 +694,7 @@ pub fn spawn_physics_thread(
 				active_vehicle.as_ref(),
 				active_kcc.as_ref(),
 				vehicle_autopilot,
+				&rewind_buf,
 			);
 
 			let mut last_tick = Instant::now();
@@ -605,16 +736,18 @@ pub fn spawn_physics_thread(
 					match cmd {
 						PhysicsCommand::TogglePause => {
 							paused = !paused;
+							sim_accum = 0.0;
 							last_tick = Instant::now();
 							send_notice(UiNotice::PauseChanged(paused));
 							state_mutated = true;
 						}
 						PhysicsCommand::SingleStep => {
 							paused = true;
+							sim_accum = 0.0;
 							send_notice(UiNotice::PauseChanged(true));
-							let dt = world.settings().fixed_time_step;
-							step_physics_world(
-								&mut world,
+							let fixed_dt = backend.world().settings().fixed_time_step;
+							step_physics_fixed_one(
+								backend.world_mut(),
 								current_scene,
 								&mut active_vehicle,
 								&mut active_kcc,
@@ -622,28 +755,60 @@ pub fn spawn_physics_thread(
 								manual_vehicle_control,
 								&mut sliced_meshes,
 								&mut step_counter,
-								&mut pre_step_accum,
 								&mut event_log,
-								dt,
+								fixed_dt,
 							);
+							if let Some(sec) = secondary_backend.as_mut() {
+								secondary_profile = Some(sec.step(fixed_dt));
+							}
+							rewind_buf.push(backend.world(), step_counter, &sliced_meshes);
 							state_mutated = true;
 						}
+						PhysicsCommand::StepBack => {
+							paused = true;
+							sim_accum = 0.0;
+							send_notice(UiNotice::PauseChanged(true));
+							if let Some(entry) = rewind_buf.step_back() {
+								backend.world_mut().load_snapshot(&entry.snapshot);
+								sliced_meshes = entry.sliced_meshes.clone();
+								step_counter = entry.step;
+								state_mutated = true;
+							}
+						}
+						PhysicsCommand::ScrubToIndex(idx) => {
+							paused = true;
+							sim_accum = 0.0;
+							send_notice(UiNotice::PauseChanged(true));
+							if let Some(entry) = rewind_buf.seek(idx) {
+								backend.world_mut().load_snapshot(&entry.snapshot);
+								sliced_meshes = entry.sliced_meshes.clone();
+								step_counter = entry.step;
+								state_mutated = true;
+							}
+						}
 						PhysicsCommand::ResetScene => {
-							let (v, k) = load_scene_full(&mut world, current_scene);
+							let (v, k) = backend.load_scene_full(current_scene);
+							sync_contact_impulse_events(backend.world_mut(), current_scene);
+							if let Some(sec) = secondary_backend.as_mut() {
+								sec.load_scene(current_scene);
+								secondary_profile = None;
+							}
 							active_vehicle = v;
 							active_kcc = k;
-							apply_initial_bullet_speed(&mut world, current_scene, bullet_speed);
+							apply_initial_bullet_speed(backend.world_mut(), current_scene, bullet_speed);
 							event_log.clear();
 							sliced_meshes.clear();
 							slice_counter = 0;
 							fracture_counter = 0;
 							step_counter = 0;
-							pre_step_accum = 0.0;
+							sim_accum = 0.0;
 							saved_snapshot = None;
+							rewind_buf.clear();
+							rewind_buf.push(backend.world(), step_counter, &sliced_meshes);
 							push_event_log(&mut event_log, format!("Reset: {}", current_scene.name()));
 							last_tick = Instant::now();
 							send_notice(UiNotice::SyncSettings {
-								settings: *world.settings(),
+								settings: *backend.world().settings(),
 								scene: current_scene,
 							});
 							send_notice(UiNotice::Toast {
@@ -655,21 +820,28 @@ pub fn spawn_physics_thread(
 						}
 						PhysicsCommand::SelectScene(scene) => {
 							current_scene = scene;
-							let (v, k) = load_scene_full(&mut world, current_scene);
+							let (v, k) = backend.load_scene_full(current_scene);
+							sync_contact_impulse_events(backend.world_mut(), current_scene);
+							if let Some(sec) = secondary_backend.as_mut() {
+								sec.load_scene(current_scene);
+								secondary_profile = None;
+							}
 							active_vehicle = v;
 							active_kcc = k;
-							apply_initial_bullet_speed(&mut world, current_scene, bullet_speed);
+							apply_initial_bullet_speed(backend.world_mut(), current_scene, bullet_speed);
 							event_log.clear();
 							sliced_meshes.clear();
 							slice_counter = 0;
 							fracture_counter = 0;
 							step_counter = 0;
-							pre_step_accum = 0.0;
+							sim_accum = 0.0;
 							saved_snapshot = None;
+							rewind_buf.clear();
+							rewind_buf.push(backend.world(), step_counter, &sliced_meshes);
 							push_event_log(&mut event_log, format!("Loaded: {}", current_scene.name()));
 							last_tick = Instant::now();
 							send_notice(UiNotice::SyncSettings {
-								settings: *world.settings(),
+								settings: *backend.world().settings(),
 								scene: current_scene,
 							});
 							send_notice(UiNotice::Toast {
@@ -679,8 +851,64 @@ pub fn spawn_physics_thread(
 							});
 							state_mutated = true;
 						}
+						PhysicsCommand::LoadPlugin(path) => {
+							match DynamicPluginBackend::load(&path) {
+								Ok(mut plugin) => {
+									let eng_name = plugin.name().to_owned();
+									plugin.load_scene(current_scene);
+									secondary_backend = Some(Box::new(plugin));
+									secondary_profile = None;
+									let msg = format!("Loaded engine plugin '{eng_name}' from {}", path.display());
+									push_event_log(&mut event_log, msg);
+									send_notice(UiNotice::PluginLoaded(eng_name.clone()));
+									send_notice(UiNotice::Toast {
+										title: "Engine Loaded".to_owned(),
+										message: format!("{eng_name} ready for comparison."),
+										kind: ToastKind::Success,
+									});
+								}
+								Err(err) => {
+									push_event_log(&mut event_log, format!("Plugin load failed: {err}"));
+									send_notice(UiNotice::Toast {
+										title: "Plugin Error".to_owned(),
+										message: err,
+										kind: ToastKind::Warning,
+									});
+								}
+							}
+							state_mutated = true;
+						}
+						PhysicsCommand::UnloadPlugin => {
+							if let Some(prev) = secondary_backend.take() {
+								let prev_name = prev.name().to_owned();
+								drop(prev);
+								secondary_profile = None;
+								push_event_log(&mut event_log, format!("Unloaded engine plugin: {prev_name}"));
+								send_notice(UiNotice::PluginUnloaded);
+								send_notice(UiNotice::Toast {
+									title: "Engine Unloaded".to_owned(),
+									message: format!("Detached {prev_name}."),
+									kind: ToastKind::Info,
+								});
+								state_mutated = true;
+							}
+						}
+						PhysicsCommand::SetViewMode(mode) => {
+							let label = match mode {
+								1 => "Ghost",
+								2 => "Split",
+								_ => "Single",
+							};
+							if secondary_backend.is_none() && mode != 0 {
+								push_event_log(
+									&mut event_log,
+									format!("View mode '{label}' ready (load a second engine plugin to compare)."),
+								);
+								state_mutated = true;
+							}
+						}
 						PhysicsCommand::SaveSnapshot => {
-							saved_snapshot = Some(world.save_snapshot());
+							saved_snapshot = Some(backend.world().save_snapshot());
 							push_event_log(&mut event_log, "Snapshot saved.".to_owned());
 							send_notice(UiNotice::Toast {
 								title: "Snapshot Saved".to_owned(),
@@ -691,7 +919,7 @@ pub fn spawn_physics_thread(
 						}
 						PhysicsCommand::LoadSnapshot => {
 							if let Some(snap) = saved_snapshot.as_ref() {
-								world.load_snapshot(snap);
+								backend.world_mut().load_snapshot(snap);
 								sliced_meshes.clear();
 								push_event_log(&mut event_log, "Snapshot restored.".to_owned());
 								send_notice(UiNotice::Toast {
@@ -709,7 +937,7 @@ pub fn spawn_physics_thread(
 							state_mutated = true;
 						}
 						PhysicsCommand::DropBox => {
-							let _ = world.create_body(BodyDesc {
+							let _ = backend.world_mut().create_body(BodyDesc {
 								pose: Pose::from_position(Vec3::new(0.0, 8.0, 0.0)),
 								shape: Shape::Box {
 									half_extents: Vec3::splat(0.45),
@@ -720,7 +948,7 @@ pub fn spawn_physics_thread(
 							state_mutated = true;
 						}
 						PhysicsCommand::DropSphere => {
-							let _ = world.create_body(BodyDesc {
+							let _ = backend.world_mut().create_body(BodyDesc {
 								pose: Pose::from_position(Vec3::new(0.2, 8.0, 0.0)),
 								shape: Shape::Sphere { radius: 0.45 },
 								..Default::default()
@@ -729,6 +957,7 @@ pub fn spawn_physics_thread(
 							state_mutated = true;
 						}
 						PhysicsCommand::SliceBodies => {
+							let world = backend.world_mut();
 							let dynamic_targets: Vec<(BodyHandle, Vec3, f32)> = world
 								.iter_bodies()
 								.filter(|v| v.body_type() == BodyType::Dynamic && !v.collider.is_trigger)
@@ -791,6 +1020,7 @@ pub fn spawn_physics_thread(
 							}
 						}
 						PhysicsCommand::FractureBodies => {
+							let world = backend.world_mut();
 							let dynamic_targets: Vec<(BodyHandle, f32)> = world
 								.iter_bodies()
 								.filter(|v| {
@@ -800,7 +1030,26 @@ pub fn spawn_physics_thread(
 								})
 								.map(|v| (v.handle, v.mass_props.mass))
 								.collect();
-							if !dynamic_targets.is_empty() && world.body_count() < 160 {
+							if dynamic_targets.is_empty() {
+								push_event_log(&mut event_log, "Fracture skipped: no shatterable dynamic bodies.".to_owned());
+								send_notice(UiNotice::Toast {
+									title: "Fracture Skipped".to_owned(),
+									message: "No shatterable dynamic bodies found.".to_owned(),
+									kind: ToastKind::Warning,
+								});
+								state_mutated = true;
+							} else if world.body_count() >= 160 {
+								push_event_log(
+									&mut event_log,
+									format!("Fracture skipped: body cap reached ({}/160).", world.body_count()),
+								);
+								send_notice(UiNotice::Toast {
+									title: "Body Cap Reached".to_owned(),
+									message: "Reset scene to fracture more bodies (cap: 160).".to_owned(),
+									kind: ToastKind::Warning,
+								});
+								state_mutated = true;
+							} else {
 								fracture_counter += 1;
 								let pattern = VoronoiPattern::Uniform {
 									cell_count: 8,
@@ -813,16 +1062,22 @@ pub fn spawn_physics_thread(
 										outward_impulse: (mass * 0.6).min(4.0),
 										..FractureOptions::default()
 									};
-									if let Ok(Some(res)) = world.fracture_body(h, &pattern, opts) {
-										sliced_meshes.remove(&h);
-										total_shards += res.pieces.len();
-										for fp in res.pieces {
-											sliced_meshes.insert(
-												fp.body,
-												Arc::new((fp.piece.mesh_vertices, fp.piece.mesh_indices)),
-											);
+									match world.fracture_body(h, &pattern, opts) {
+										Ok(Some(res)) => {
+											sliced_meshes.remove(&h);
+											total_shards += res.pieces.len();
+											for fp in res.pieces {
+												sliced_meshes.insert(
+													fp.body,
+													Arc::new((fp.piece.mesh_vertices, fp.piece.mesh_indices)),
+												);
+											}
+											shattered += 1;
 										}
-										shattered += 1;
+										Ok(None) => {}
+										Err(err) => {
+											push_event_log(&mut event_log, format!("Fracture error on {h:?}: {err}"));
+										}
 									}
 								}
 								if shattered > 0 {
@@ -839,11 +1094,14 @@ pub fn spawn_physics_thread(
 										kind: ToastKind::Success,
 									});
 									state_mutated = true;
+								} else {
+									push_event_log(&mut event_log, "Fracture produced no valid shards.".to_owned());
+									state_mutated = true;
 								}
 							}
 						}
 						PhysicsCommand::FireBullet => {
-							let _ = world.create_body(BodyDesc {
+							let _ = backend.world_mut().create_body(BodyDesc {
 								pose: Pose::from_position(Vec3::new(-6.0, 1.35, 0.0)),
 								shape: Shape::Sphere { radius: 0.08 },
 								mass: 0.5,
@@ -858,6 +1116,7 @@ pub fn spawn_physics_thread(
 						PhysicsCommand::SetBulletSpeed(v) => {
 							bullet_speed = v.clamp(5.0, 250.0);
 							if current_scene == SceneKind::GlassBulletFracture {
+								let world = backend.world_mut();
 								let bullets: Vec<BodyHandle> = world
 									.iter_bodies()
 									.filter(|b| {
@@ -878,29 +1137,29 @@ pub fn spawn_physics_thread(
 							sim_speed = v.clamp(0.1, 2.0);
 						}
 						PhysicsCommand::SetSleeping(v) => {
-							let mut cfg = *world.settings();
+							let mut cfg = *backend.world().settings();
 							cfg.set_sleeping(v);
-							world.set_settings(cfg);
+							backend.world_mut().set_settings(cfg);
 						}
 						PhysicsCommand::SetSpeculative(v) => {
-							let mut cfg = *world.settings();
+							let mut cfg = *backend.world().settings();
 							cfg.set_speculative_contacts(v);
-							world.set_settings(cfg);
+							backend.world_mut().set_settings(cfg);
 						}
 						PhysicsCommand::SetGyro(v) => {
-							let mut cfg = *world.settings();
+							let mut cfg = *backend.world().settings();
 							cfg.set_gyroscopic_torque(v);
-							world.set_settings(cfg);
+							backend.world_mut().set_settings(cfg);
 						}
 						PhysicsCommand::SetVelIters(v) => {
-							let mut cfg = *world.settings();
+							let mut cfg = *backend.world().settings();
 							cfg.velocity_iterations = v.clamp(4, 40);
-							world.set_settings(cfg);
+							backend.world_mut().set_settings(cfg);
 						}
 						PhysicsCommand::SetThreads(v) => {
-							let mut cfg = *world.settings();
+							let mut cfg = *backend.world().settings();
 							cfg.thread_count = v.clamp(1, 8);
-							world.set_settings(cfg);
+							backend.world_mut().set_settings(cfg);
 						}
 						PhysicsCommand::SetVehicleAutopilot(enabled) => {
 							vehicle_autopilot = enabled;
@@ -943,34 +1202,45 @@ pub fn spawn_physics_thread(
 					break;
 				}
 
+				let world = backend.world_mut();
 				if !paused {
 					let now = Instant::now();
 					let real_dt = (now - last_tick).as_secs_f32().clamp(0.0, 0.05);
-					if real_dt >= 0.004 {
-						last_tick = now;
-						let dt = real_dt * sim_speed;
-						if dt > 0.0 {
-							step_physics_world(
-								&mut world,
-								current_scene,
-								&mut active_vehicle,
-								&mut active_kcc,
-								vehicle_autopilot,
-								manual_vehicle_control,
-								&mut sliced_meshes,
-								&mut step_counter,
-								&mut pre_step_accum,
-								&mut event_log,
-								dt,
-							);
-							state_mutated = true;
+					last_tick = now;
+					let fixed_dt = world.settings().fixed_time_step;
+					sim_accum += real_dt * sim_speed;
+					let mut sub_left = world.settings().max_sub_steps;
+					while sim_accum >= fixed_dt && sub_left > 0 {
+						sub_left -= 1;
+						sim_accum -= fixed_dt;
+						step_physics_fixed_one(
+							world,
+							current_scene,
+							&mut active_vehicle,
+							&mut active_kcc,
+							vehicle_autopilot,
+							manual_vehicle_control,
+							&mut sliced_meshes,
+							&mut step_counter,
+							&mut event_log,
+							fixed_dt,
+						);
+						if let Some(sec) = secondary_backend.as_mut() {
+							secondary_profile = Some(sec.step(fixed_dt));
 						}
+						rewind_buf.push(world, step_counter, &sliced_meshes);
+						state_mutated = true;
+					}
+					if sub_left == 0 {
+						sim_accum = 0.0;
 					}
 				}
 
 				if state_mutated {
 					publish(
-						&world,
+						&backend,
+						secondary_backend.as_deref(),
+						secondary_profile,
 						&sliced_meshes,
 						step_counter,
 						paused,
@@ -978,6 +1248,7 @@ pub fn spawn_physics_thread(
 						active_vehicle.as_ref(),
 						active_kcc.as_ref(),
 						vehicle_autopilot,
+						&rewind_buf,
 					);
 				}
 
@@ -993,4 +1264,56 @@ pub fn spawn_physics_thread(
 			}
 		})
 		.expect("Failed to spawn baryon-observer-sim thread")
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::scenes::load_scene_full;
+
+	#[test]
+	fn diag_tall_tower_sleep() {
+		let mut world = PhysicsWorld::new();
+		let _ = load_scene_full(&mut world, SceneKind::TallTower25);
+		let dt = world.settings().fixed_time_step;
+		eprintln!(
+			"settings: sleeping={} lin_thresh={} ang_thresh={} time_to_sleep={} fixed_dt={}",
+			world.settings().sleeping_enabled(),
+			world.settings().sleep_linear_threshold,
+			world.settings().sleep_angular_threshold,
+			world.settings().time_to_sleep,
+			dt
+		);
+		let mut first_all_sleep = None;
+		for frame in 1..=900_u32 {
+			world.step(dt);
+			let mut dyn_count = 0_usize;
+			let mut sleeping = 0_usize;
+			let mut max_v = 0.0_f32;
+			let mut max_w = 0.0_f32;
+			let mut min_timer = f32::MAX;
+			for b in world.iter_bodies() {
+				if b.body_type() != BodyType::Dynamic {
+					continue;
+				}
+				dyn_count += 1;
+				if b.is_sleeping() {
+					sleeping += 1;
+				}
+				max_v = max_v.max(b.motion.linear_velocity.length());
+				max_w = max_w.max(b.motion.angular_velocity.length());
+				min_timer = min_timer.min(b.state.sleep_timer);
+			}
+			if frame == 60 || frame == 120 || frame == 240 || frame == 480 || frame == 800 || frame == 900 {
+				eprintln!(
+					"frame {frame:4}: sleep={sleeping}/{dyn_count} max_v={max_v:.6} max_w={max_w:.6} min_timer={min_timer:.3}"
+				);
+			}
+			if sleeping == dyn_count && dyn_count > 0 && first_all_sleep.is_none() {
+				first_all_sleep = Some(frame);
+				eprintln!("ALL SLEEPING at frame {frame}!");
+			}
+		}
+		assert!(first_all_sleep.is_some(), "TallTower25 did not sleep within 900 frames");
+	}
 }

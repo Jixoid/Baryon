@@ -1,0 +1,15 @@
+[package]
+name = "baryon_scenes"
+description = "Headless shared simulation scene builders for Baryon tests, benchmarks, and observer."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+baryon_math.workspace = true
+baryon_core.workspace = true
+baryon_collision.workspace = true
+baryon_dynamics.workspace = true

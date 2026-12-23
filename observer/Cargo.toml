@@ -10,6 +10,7 @@ default-run = "observer"
 
 [dependencies]
 baryon = { path = "..", features = ["serde"] }
+observer_plugin_loader = { path = "plugin_loader" }
 nimbus = { git = "https://github.com/Jixoid/Nimbus" }
 nimbus_rhi_vk = { git = "https://github.com/Jixoid/Nimbus" }
 mochi_except = { git = "https://github.com/Jixoid/Mochi" }

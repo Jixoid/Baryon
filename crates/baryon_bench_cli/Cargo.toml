@@ -1,0 +1,21 @@
+[package]
+name = "baryon_bench_cli"
+description = "Headless sequential physics engine benchmark CLI comparing Baryon against Observer ABI v1 plugins."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "baryon-bench"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+baryon_core.workspace = true
+baryon_dynamics.workspace = true
+baryon_scenes.workspace = true
+observer_plugin_loader = { path = "../../observer/plugin_loader" }
+serde.workspace = true
+serde_json.workspace = true

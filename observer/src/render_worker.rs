@@ -87,6 +87,7 @@ pub fn spawn_render_thread(
 			};
 
 			let mut current_size: (u32, u32) = (0, 0);
+			let mut current_sec_size: (u32, u32) = (0, 0);
 			let mut last_seen_gen = 0_u64;
 			let start_time = Instant::now();
 			let mut last_frame_time = start_time;
@@ -106,20 +107,46 @@ pub fn spawn_render_thread(
 
 				let vw = vp.width.max(160);
 				let vh = vp.height.max(120);
+				let split_active = vp.view_mode == 2 && frame.secondary_name.is_some();
+				let (prim_w, sec_w) = if split_active {
+					let left = (vw / 2).max(80);
+					let right = (vw - left).max(80);
+					(left, right)
+				} else {
+					(vw, 0)
+				};
 
-				if (vw, vh) != current_size {
-					match mochi.recreate_export_target(vw, vh) {
+				if (prim_w, vh) != current_size {
+					match mochi.recreate_export_target(prim_w, vh) {
 						Ok((handle, allocation_size)) => {
-							current_size = (vw, vh);
+							current_size = (prim_w, vh);
 							let _ = event_tx.send(MochiRenderEvent::ExportedTarget {
 								handle,
 								allocation_size,
-								width: vw,
+								width: prim_w,
 								height: vh,
 							});
 						}
 						Err(err) => {
-							eprintln!("Mochi failed to recreate exportable target ({vw}x{vh}): {err}");
+							eprintln!("Mochi failed to recreate exportable target ({prim_w}x{vh}): {err}");
+							continue;
+						}
+					}
+				}
+
+				if split_active && (sec_w, vh) != current_sec_size {
+					match mochi.recreate_secondary_export_target(sec_w, vh) {
+						Ok((handle, allocation_size)) => {
+							current_sec_size = (sec_w, vh);
+							let _ = event_tx.send(MochiRenderEvent::SecondaryExportedTarget {
+								handle,
+								allocation_size,
+								width: sec_w,
+								height: vh,
+							});
+						}
+						Err(err) => {
+							eprintln!("Mochi failed to recreate secondary target ({sec_w}x{vh}): {err}");
 							continue;
 						}
 					}
@@ -137,8 +164,17 @@ pub fn spawn_render_thread(
 				let dt = (now - last_frame_time).as_secs_f32().clamp(0.001, 0.1);
 				last_frame_time = now;
 
-				if let Err(err) = mochi.render_frame(&cam, &frame, vp.opts, vp.is_dark, vw, vh, time, dt) {
+				if let Err(err) =
+					mochi.render_frame(&cam, &frame, vp.opts, vp.is_dark, vp.view_mode, prim_w, vh, time, dt)
+				{
 					eprintln!("Mochi render_frame error: {err}");
+					continue;
+				}
+				if split_active
+					&& let Err(err) =
+						mochi.render_secondary_frame(&cam, &frame, vp.opts, vp.is_dark, sec_w, vh, time, dt)
+				{
+					eprintln!("Mochi render_secondary_frame error: {err}");
 					continue;
 				}
 

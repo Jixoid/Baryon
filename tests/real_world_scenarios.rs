@@ -1,7 +1,7 @@
 // Copyright (C) 2025-2026 Kerim Aslan
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! Real-world multi-system integration scenarios and scaling benchmarks via `baryon`.
+//! Real-world multi-system integration scenarios via `baryon`.
 
 #![forbid(unsafe_code)]
 
@@ -12,181 +12,14 @@ use baryon::math::{Pose, Quat, Vec3};
 use baryon::world::{ContactFilter, ContactFilterContext, ContactModify, ContactModifyContext};
 use baryon::{BodyDesc, BodyHandle, BodyType, CollisionEvent, JointDesc, PhysicsWorld, Shape};
 use common::{
-	DT, ProfileSummary, add_dynamic_box, add_dynamic_sphere, add_static_box, assert_worlds_bit_identical,
-	measure_profile_summary, world_with_threads,
+	DT, add_dynamic_box, add_dynamic_sphere, add_static_box, assert_worlds_bit_identical, world_with_threads,
 };
 use std::sync::Arc;
-
-fn median_of_3(mut vals: [f64; 3]) -> f64 {
-	vals.sort_by(f64::total_cmp);
-	vals[1]
-}
 
 fn default_gravity_world(threads: usize) -> PhysicsWorld {
 	let mut w = world_with_threads(threads);
 	w.set_acceleration_field(Vec3::new(0.0, -9.81, 0.0));
 	w
-}
-
-#[test]
-#[ignore = "heavy 10k-body scaling benchmark; run with cargo test --release -- --ignored"]
-fn s1_10k_box_drop_broadphase_integrator_scaling_and_determinism() {
-	let build = |threads: usize| {
-		let mut w = default_gravity_world(threads);
-		let mut settings = *w.settings();
-		settings.set_sleeping(false);
-		w.set_settings(settings);
-
-		add_static_box(&mut w, Vec3::new(0.0, -0.5, 0.0), Vec3::new(60.0, 0.5, 60.0));
-		for ix in 0..25 {
-			for iy in 0..20 {
-				for iz in 0..20 {
-					let idx = (ix * 400 + iy * 20 + iz) as f32;
-					let pos = Vec3::new(
-						(ix as f32 - 12.0) * 0.86,
-						(iy as f32).mul_add(0.86, 0.5),
-						(iz as f32 - 9.5) * 0.86,
-					);
-					w.create_body(BodyDesc {
-						pose: Pose::from_position(pos),
-						shape: Shape::Box {
-							half_extents: Vec3::splat(0.42),
-						},
-						body_type: BodyType::Dynamic,
-						mass: 1.0,
-						use_ccd: false,
-						linear_velocity: Vec3::new((idx * 0.37).sin() * 0.6, -0.5, (idx * 0.53).cos() * 0.6),
-						angular_velocity: Vec3::new((idx * 0.19).cos() * 0.8, (idx * 0.29).sin() * 0.8, 0.3),
-						..Default::default()
-					})
-					.unwrap();
-				}
-			}
-		}
-		assert_eq!(w.body_count(), 10_001);
-		w
-	};
-
-	let run_trials = |threads: usize| -> ([ProfileSummary; 3], PhysicsWorld) {
-		let mut summaries = [ProfileSummary::default(); 3];
-		let mut final_world = None;
-		for slot in &mut summaries {
-			let mut w = build(threads);
-			*slot = measure_profile_summary(&mut w, 2, 8, DT);
-			final_world = Some(w);
-		}
-		(summaries, final_world.unwrap())
-	};
-
-	let (t1_trials, w1) = run_trials(1);
-	let (t4_trials, w4) = run_trials(4);
-
-	assert!(t1_trials[0].max_broadphase_pairs > 5_000 && t4_trials[0].max_broadphase_pairs > 5_000);
-	assert_worlds_bit_identical(&w1, &w4);
-
-	let t1_bp = median_of_3([
-		t1_trials[0].broadphase_median_ms,
-		t1_trials[1].broadphase_median_ms,
-		t1_trials[2].broadphase_median_ms,
-	]);
-	let t4_bp = median_of_3([
-		t4_trials[0].broadphase_median_ms,
-		t4_trials[1].broadphase_median_ms,
-		t4_trials[2].broadphase_median_ms,
-	]);
-	let t1_integ = median_of_3([
-		t1_trials[0].integrator_median_ms,
-		t1_trials[1].integrator_median_ms,
-		t1_trials[2].integrator_median_ms,
-	]);
-	let t4_integ = median_of_3([
-		t4_trials[0].integrator_median_ms,
-		t4_trials[1].integrator_median_ms,
-		t4_trials[2].integrator_median_ms,
-	]);
-	#[cfg(not(debug_assertions))]
-	{
-		assert!(t4_bp < t1_bp, "broadphase t4={t4_bp} vs t1={t1_bp}");
-		assert!(t4_integ < t1_integ, "integrator t4={t4_integ} vs t1={t1_integ}");
-	}
-	let _ = (t1_bp, t4_bp, t1_integ, t4_integ);
-}
-
-#[test]
-#[ignore = "heavy 4k-box single-island solver benchmark; run with --release -- --ignored"]
-fn s2_single_island_graph_coloring_solver_scaling_and_determinism() {
-	let build = |threads: usize| {
-		let mut w = default_gravity_world(threads);
-		let mut settings = *w.settings();
-		settings.set_sleeping(false);
-		w.set_settings(settings);
-
-		add_static_box(&mut w, Vec3::new(0.0, -0.5, 0.0), Vec3::new(50.0, 0.5, 50.0));
-		for ix in 0..25 {
-			for iy in 0..10 {
-				for iz in 0..16 {
-					let pos = Vec3::new(
-						(ix as f32 - 12.0) * 0.99,
-						(iy as f32).mul_add(0.99, 0.49),
-						(iz as f32 - 7.5) * 0.99,
-					);
-					w.create_body(BodyDesc {
-						pose: Pose::from_position(pos),
-						shape: Shape::Box {
-							half_extents: Vec3::splat(0.5),
-						},
-						body_type: BodyType::Dynamic,
-						mass: 1.0,
-						use_ccd: false,
-						..Default::default()
-					})
-					.unwrap();
-				}
-			}
-		}
-		assert_eq!(w.body_count(), 4_001);
-		for _ in 0..3 {
-			w.step(DT);
-		}
-		w
-	};
-
-	let run_trials = |threads: usize| -> ([ProfileSummary; 3], PhysicsWorld) {
-		let mut summaries = [ProfileSummary::default(); 3];
-		let mut final_world = None;
-		for slot in &mut summaries {
-			let mut w = build(threads);
-			*slot = measure_profile_summary(&mut w, 2, 8, DT);
-			final_world = Some(w);
-		}
-		(summaries, final_world.unwrap())
-	};
-
-	let (t1_trials, w1) = run_trials(1);
-	let (t4_trials, w4) = run_trials(4);
-
-	assert_eq!(t1_trials[0].min_island_count, 1);
-	assert_eq!(t1_trials[0].max_island_count, 1);
-	assert_eq!(t4_trials[0].min_island_count, 1);
-	assert_eq!(t4_trials[0].max_island_count, 1);
-	assert!(t1_trials[0].max_contact_count > 2_000);
-	assert_worlds_bit_identical(&w1, &w4);
-
-	let t1_solver = median_of_3([
-		t1_trials[0].solver_median_ms,
-		t1_trials[1].solver_median_ms,
-		t1_trials[2].solver_median_ms,
-	]);
-	let t4_solver = median_of_3([
-		t4_trials[0].solver_median_ms,
-		t4_trials[1].solver_median_ms,
-		t4_trials[2].solver_median_ms,
-	]);
-	#[cfg(not(debug_assertions))]
-	{
-		assert!(t4_solver < t1_solver, "solver t4={t4_solver} vs t1={t1_solver}");
-	}
-	let _ = (t1_solver, t4_solver);
 }
 
 #[test]

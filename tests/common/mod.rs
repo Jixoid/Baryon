@@ -13,6 +13,14 @@ use baryon::world::Joint;
 
 pub const DT: f32 = 1.0 / 60.0;
 
+// Shared numerical tolerances for integration and determinism assertions.
+pub const EPS_TIGHT: f32 = 1e-6;
+pub const EPS_POS: f32 = 1e-3;
+pub const EPS_VEL: f32 = 1e-3;
+pub const EPS_ANG: f32 = 1e-3;
+pub const EPS_ENERGY: f32 = 1e-2;
+pub const EPS_LOOSE: f32 = 5e-2;
+
 #[must_use]
 pub fn world_with_threads(thread_count: usize) -> PhysicsWorld {
 	let mut world = PhysicsWorld::new();
@@ -162,6 +170,109 @@ pub fn assert_worlds_bit_identical(a: &PhysicsWorld, b: &PhysicsWorld) {
 		let bytes_a = serde_json::to_vec(&snap_a).expect("serialize snapshot A");
 		let bytes_b = serde_json::to_vec(&snap_b).expect("serialize snapshot B");
 		assert_eq!(bytes_a, bytes_b, "serialized WorldSnapshot byte mismatch");
+	}
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Stats {
+	pub count: usize,
+	pub min: f64,
+	pub max: f64,
+	pub mean: f64,
+	pub median: f64,
+	pub p95: f64,
+	pub p99: f64,
+}
+
+fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
+	if sorted.is_empty() {
+		return 0.0;
+	}
+	if sorted.len() == 1 {
+		return sorted[0];
+	}
+	let rank = (p / 100.0) * (sorted.len() - 1) as f64;
+	let lo = rank.floor() as usize;
+	let hi = rank.ceil() as usize;
+	let frac = rank - lo as f64;
+	sorted[lo] + frac * (sorted[hi] - sorted[lo])
+}
+
+#[must_use]
+pub fn compute_stats(values: &[f64]) -> Stats {
+	if values.is_empty() {
+		return Stats::default();
+	}
+	let mut sorted = values.to_vec();
+	sorted.sort_by(f64::total_cmp);
+	let sum: f64 = sorted.iter().sum();
+	Stats {
+		count: sorted.len(),
+		min: sorted[0],
+		max: sorted[sorted.len() - 1],
+		mean: sum / sorted.len() as f64,
+		median: percentile_sorted(&sorted, 50.0),
+		p95: percentile_sorted(&sorted, 95.0),
+		p99: percentile_sorted(&sorted, 99.0),
+	}
+}
+
+/// Opt-in allocation counter hook for integration tests.
+///
+/// Note: The workspace sets `unsafe_code = "forbid"`, so a `#[global_allocator]`
+/// implementing `std::alloc::GlobalAlloc` cannot live directly in this module.
+/// To enable live counting, wire an external/dev-only allocator crate that opts
+/// out of `forbid(unsafe_code)` (or pass a custom backend).
+pub mod alloc_counter {
+	use std::sync::atomic::{AtomicUsize, Ordering};
+
+	#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+	pub struct AllocSnapshot {
+		pub allocs: usize,
+		pub deallocs: usize,
+		pub bytes_allocated: usize,
+	}
+
+	static ALLOCS: AtomicUsize = AtomicUsize::new(0);
+	static DEALLOCS: AtomicUsize = AtomicUsize::new(0);
+	static BYTES: AtomicUsize = AtomicUsize::new(0);
+
+	pub fn record_alloc(bytes: usize) {
+		ALLOCS.fetch_add(1, Ordering::Relaxed);
+		BYTES.fetch_add(bytes, Ordering::Relaxed);
+	}
+
+	pub fn record_dealloc() {
+		DEALLOCS.fetch_add(1, Ordering::Relaxed);
+	}
+
+	pub fn reset() {
+		ALLOCS.store(0, Ordering::Relaxed);
+		DEALLOCS.store(0, Ordering::Relaxed);
+		BYTES.store(0, Ordering::Relaxed);
+	}
+
+	#[must_use]
+	pub fn snapshot() -> AllocSnapshot {
+		AllocSnapshot {
+			allocs: ALLOCS.load(Ordering::Relaxed),
+			deallocs: DEALLOCS.load(Ordering::Relaxed),
+			bytes_allocated: BYTES.load(Ordering::Relaxed),
+		}
+	}
+
+	pub fn measure<R>(f: impl FnOnce() -> R) -> (R, AllocSnapshot) {
+		let before = snapshot();
+		let out = f();
+		let after = snapshot();
+		(
+			out,
+			AllocSnapshot {
+				allocs: after.allocs.saturating_sub(before.allocs),
+				deallocs: after.deallocs.saturating_sub(before.deallocs),
+				bytes_allocated: after.bytes_allocated.saturating_sub(before.bytes_allocated),
+			},
+		)
 	}
 }
 

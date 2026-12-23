@@ -241,11 +241,7 @@ pub(super) fn solve_single_island_velocities(
 	#[cfg(feature = "parallel")]
 	let mut use_coop_contact_scope = false;
 
-	let eff_coloring_threshold = if thread_count <= 1 {
-		COLORING_THRESHOLD.max(512)
-	} else {
-		COLORING_THRESHOLD
-	};
+	let eff_coloring_threshold = COLORING_THRESHOLD;
 	let has_contact_colors: bool = if active_count < eff_coloring_threshold {
 		contact_colors.clear();
 		cached.reserve(active_count);

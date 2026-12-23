@@ -25,6 +25,8 @@ Doğrudan Baryon Observer'ın 3B görüntüleyicisi ile üretilmiştir (`cargo t
 | **Spiral Domino Şelalesi** | **Yoğun Kutu Yığını (Uyku ve NGS Kararlılığı)** |
 | ![Spiral Domino Şelalesi](docs/assets/spiral_domino_cascade.png) | ![Yoğun Kutu Yığını](docs/assets/dense_box_pile_1000.png) |
 
+> *Not: 4. ekran görüntüsü (`docs/assets/dense_box_pile_1000.png`) sahne temizliğinden önce üretilmiştir; `#[ignore]` doküman ekran görüntüsü hedefi artık `DynamicRain2000` sahnesini çizmektedir.*
+
 ---
 
 ## Doğrulanmış Yetenekler
@@ -48,7 +50,9 @@ Doğrudan Baryon Observer'ın 3B görüntüleyicisi ile üretilmiştir (`cargo t
 │   ├── baryon_math/            # Özel Vec2/Vec3/Vec4, Quat, Mat3/Mat4, Pose, Aabb, Ray, Plane
 │   ├── baryon_core/            # Nesil-güvenli handle'lar, SimulationSettings, LockAxis, CollisionFilter
 │   ├── baryon_collision/       # 10 şekil, SAH BVH StaticMesh, DynamicBvh, GJK/EPA, SAT, sorgular
-│   └── baryon_dynamics/        # SoA BodyStorage, PhysicsWorld, 7 eklem türü, CCD, NGS + PCG çözücü
+│   ├── baryon_dynamics/        # SoA BodyStorage, PhysicsWorld, 7 eklem türü, CCD, NGS + PCG çözücü
+│   ├── baryon_scenes/          # Paylaşılan 34 sahnelik kütüphane (0..=31, 32: ConvexVsMesh, 33: RagdollPile)
+│   └── baryon_bench_cli/       # Başsız (headless) otonom `baryon-bench` CLI koşucusu
 ├── tests/                      # Entegrasyon, sınır, senaryo ve vitrin doğruluk testleri
 ├── examples/                   # Çalıştırılabilir örnekler (hello_stack, joints_pendulum, queries_and_hooks)
 ├── xtask/                      # CI koşucusu (lisans, fmt, clippy, test, doc, observer)
@@ -123,12 +127,35 @@ cargo run --example joints_pendulum
 cargo run --example queries_and_hooks
 ```
 
+### Kıyaslama ve Determinizm (`baryon-bench`)
+
+Baryon, Observer ABI v1 eklentileriyle karşılaştırma yapan ve determinizmi doğrulayan başsız (headless) otonom çoklu sahne kıyaslama koşucusunu (`crates/baryon_bench_cli/`) içerir:
+
+```bash
+cargo run --release -p baryon_bench_cli -- \
+  --suite <all|core> \
+  --scenes <list> \
+  --threads <1,4,max> \
+  --frames <N> \
+  --check-determinism \
+  --plugin <path> \
+  --out <path.json>
+```
+
+Son doğrulanan mühendislik kilometre taşları:
+- **Bit düzeyinde thread'ler arası determinizm (`1T == 4T == 12T`):** 64-bit FNV-1a durum özetleriyle (hash) doğrulanmıştır (`island_velocity.rs` içinde birleştirilmiş constraint coloring eşiği).
+- **Uyku sistemi optimizasyonları:** `Pyramid15x15` sahnesinde `f54`'te tam uyku (~27x daha hızlı ortalama adım, `2.081 ms -> 0.077 ms`) ve `TallTower25` CCD uyanma döngüsü düzeltmesi (`wake_sleeping_ccd_targets` yalnızca `ccd_candidates` üzerinde döner).
+- **34 sahnelik paket:** katı cisim stres ve doğruluk (`0..=5`), eklem ve kısıtlar (`6..=10`), kinematik/statik etkileşimler (`11..=14`), görsel vitrinler (`15..=17`), özellik demoları (`18..=31`), ayrıca `ConvexVsMesh` (`32`) ve `RagdollPile` (`33`).
+
 ### Baryon Observer'ı Başlatma (3B Görsel Hata Ayıklayıcı)
 Observer; Nimbus arayüzünü, Baryon simülasyonunu ve 3B yazılım rasterizasyonunu birbirinden bağımsız üç ayrı thread üzerinde çalıştırır:
 
 ```bash
 cargo run --manifest-path observer/Cargo.toml --release
 ```
+
+- **Görünüm Modları:** `Single`, `Ghost` (tel kafes kaplama) ve yan yana **`Split`** görünümü (senkronize kamera, ABI v1 üzerinden katı gölgelendirilmiş ikincil eklenti, dikey ayırıcı ve dinamik motor etiketleri).
+- **Sahne Sürüşü ve Kırılma Olayları:** Betiklenmiş kinematik sahneleri sürer (`step_scene_kinematics`) ve Voronoi kırılma sahneleri (`VoronoiFracture` / `GlassBulletFracture`) için temas itme (contact impulse) olaylarını etkinleştirir.
 
 Kamera kontrolleri:
 - **Sol tuş sürükleme:** Döndürme (Orbit)

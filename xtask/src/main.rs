@@ -377,7 +377,7 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
 
 fn run_license() -> Result<(), ()> {
 	let root = workspace_root();
-	let scan_dirs = ["crates", "xtask", "src", "examples", "benches", "tests", "observer"];
+	let scan_dirs = ["crates", "xtask", "src", "examples", "benchmarks", "tests", "observer"];
 	let mut files = Vec::new();
 	for dir in scan_dirs {
 		let path = root.join(dir);

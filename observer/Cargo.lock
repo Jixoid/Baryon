@@ -1970,7 +1970,12 @@ dependencies = [
  "mochi_scene",
  "nimbus",
  "nimbus_rhi_vk",
+ "observer_plugin_loader",
 ]
+
+[[package]]
+name = "observer_plugin_loader"
+version = "0.1.0"
 
 [[package]]
 name = "once_cell"

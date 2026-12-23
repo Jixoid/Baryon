@@ -81,8 +81,13 @@ pub struct RenderFrameData {
 	pub body_count: usize,
 	pub joint_count: usize,
 	pub step_counter: u64,
+	pub timeline_cursor: usize,
+	pub timeline_len: usize,
 	pub paused: bool,
 	pub event_lines: Vec<String>,
+	pub ghost_bodies: Vec<RenderBody>,
+	pub secondary_profile: Option<StepProfile>,
+	pub secondary_name: Option<String>,
 }
 
 impl RenderFrameData {
@@ -214,9 +219,31 @@ impl RenderFrameData {
 			body_count: world.body_count(),
 			joint_count: world.joint_count(),
 			step_counter,
+			timeline_cursor: 0,
+			timeline_len: 1,
 			paused,
 			event_lines,
+			ghost_bodies: Vec::new(),
+			secondary_profile: None,
+			secondary_name: None,
 		}
+	}
+
+	#[allow(dead_code)]
+	pub fn attach_comparison(
+		&mut self,
+		ghost_bodies: Vec<RenderBody>,
+		profile: Option<StepProfile>,
+		name: Option<String>,
+	) {
+		self.ghost_bodies = ghost_bodies;
+		self.secondary_profile = profile;
+		self.secondary_name = name;
+	}
+
+	pub fn attach_timeline(&mut self, cursor: usize, len: usize) {
+		self.timeline_cursor = cursor;
+		self.timeline_len = len;
 	}
 
 	pub fn attach_kcc(&mut self, kcc: &baryon::KinematicCharacterController) {
@@ -247,6 +274,7 @@ pub struct DebugRenderOptions {
 	pub show_shapes: bool,
 	pub show_aabbs: bool,
 	pub show_contacts: bool,
+	pub show_normals: bool,
 	pub show_velocities: bool,
 	pub show_joints: bool,
 	pub show_vehicle_debug: bool,
@@ -261,6 +289,7 @@ impl Default for DebugRenderOptions {
 			show_shapes: true,
 			show_aabbs: false,
 			show_contacts: true,
+			show_normals: true,
 			show_velocities: true,
 			show_joints: true,
 			show_vehicle_debug: true,
@@ -781,7 +810,8 @@ fn draw_shape(fb: &mut SoftFramebuffer, vp: Mat4, eye: Vec3, shape: &Shape, pose
 				fb.draw_line_3d(vp, c, a, color, false);
 			});
 		}
-		Shape::ConvexHull { vertices } => {
+		Shape::ConvexHull(hull) => {
+			let vertices = hull.vertices();
 			if vertices.len() <= 24 {
 				for i in 0..vertices.len() {
 					let a = pose.transform_point(vertices[i]);
@@ -926,18 +956,22 @@ pub fn render_frame_to_fb(
 		}
 	}
 
-	if opts.show_contacts {
+	if opts.show_contacts || opts.show_normals {
 		for cp in &frame.contacts {
-			if let Some(p) = fb.project(vp, cp.position) {
+			if opts.show_contacts
+				&& let Some(p) = fb.project(vp, cp.position)
+			{
 				fb.fill_circle_2d(p[0], p[1], 2, Rgba::rgb(255, 70, 75));
 			}
-			fb.draw_line_3d(
-				vp,
-				cp.position,
-				cp.position + cp.normal * 0.45,
-				Rgba::rgb(255, 105, 105),
-				true,
-			);
+			if opts.show_normals {
+				fb.draw_line_3d(
+					vp,
+					cp.position,
+					cp.position + cp.normal * 0.45,
+					Rgba::rgb(255, 105, 105),
+					true,
+				);
+			}
 		}
 	}
 
@@ -1153,8 +1187,8 @@ mod tests {
 				},
 			),
 			(
-				"dense_box_pile_1000.png",
-				SceneKind::DenseBoxPile1000,
+				"dynamic_rain_2000.png",
+				SceneKind::DynamicRain2000,
 				120,
 				OrbitCamera {
 					target: Vec3::new(0.0, 3.8, 0.0),

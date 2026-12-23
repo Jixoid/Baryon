@@ -301,23 +301,40 @@ impl PhysicsWorld {
 				);
 				profile.narrowphase_ms += elapsed_ms(t_np0);
 
-				// 3b. Deterministic island waking for active contacts against sleeping BVH bodies.
+				// 3b. Deterministic island waking for disturbed contacts against sleeping BVH bodies.
 				if !sleeping_pairs.is_empty() {
+					const WAKE_SPEED_SQ: f32 = 0.12;
+					const WAKE_PEN_THRESHOLD: f32 = 0.04;
 					let mut wake_seeds = Vec::new();
 					for &pair in &sleeping_pairs {
 						let (a, b) = (pair.0, pair.1);
-						if self.manifolds.get(&pair).is_some()
+						if let Some(manifold) = self.manifolds.get(&pair)
 							&& let (Some(da), Some(db)) = (self.storage.dense_index(a), self.storage.dense_index(b))
 							&& !self.storage.colliders[da].is_trigger
 							&& !self.storage.colliders[db].is_trigger
 						{
 							let st_a = self.storage.states[da];
-							if st_a.body_type == BodyType::Dynamic && st_a.is_sleeping() {
-								wake_seeds.push(a);
-							}
 							let st_b = self.storage.states[db];
-							if st_b.body_type == BodyType::Dynamic && st_b.is_sleeping() {
-								wake_seeds.push(b);
+							let sleep_a = st_a.body_type == BodyType::Dynamic && st_a.is_sleeping();
+							let sleep_b = st_b.body_type == BodyType::Dynamic && st_b.is_sleeping();
+							if sleep_a != sleep_b {
+								let (sleep_h, awake_d, awake_st) = if sleep_a {
+									(a, db, st_b)
+								} else {
+									(b, da, st_a)
+								};
+								let mot = &self.storage.motions_hot[awake_d];
+								let disturbed = manifold.penetration > WAKE_PEN_THRESHOLD
+									|| if awake_st.body_type == BodyType::Kinematic {
+										mot.linear_velocity.length_squared() > 1e-8
+											|| mot.angular_velocity.length_squared() > 1e-8
+									} else {
+										mot.linear_velocity.length_squared() >= WAKE_SPEED_SQ
+											|| mot.angular_velocity.length_squared() >= WAKE_SPEED_SQ
+									};
+								if disturbed {
+									wake_seeds.push(sleep_h);
+								}
 							}
 						}
 					}
@@ -440,13 +457,7 @@ impl PhysicsWorld {
 	fn wake_sleeping_ccd_targets(&mut self, sub_dt: f32, max_speculative_distance: f32) {
 		let pad = Vec3::splat(max_speculative_distance.max(0.05));
 		let mut seeds = Vec::new();
-		for &h in &self.awake_non_static_handles {
-			let Some(d) = self.storage.dense_index(h) else {
-				continue;
-			};
-			if !self.storage.states[d].uses_ccd() {
-				continue;
-			}
+		for &(_h, d) in &self.scratch_arena.ccd_candidates {
 			let pose = self.storage.poses[d];
 			let disp = self.storage.motions_hot[d].linear_velocity * sub_dt;
 			let end_pose = Pose::new(pose.position + disp, pose.orientation);

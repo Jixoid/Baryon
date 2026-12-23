@@ -42,6 +42,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "baryon_bench_cli"
+version = "0.1.0"
+dependencies = [
+ "baryon_core",
+ "baryon_dynamics",
+ "baryon_scenes",
+ "observer_plugin_loader",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "baryon_collision"
 version = "0.1.0"
 dependencies = [
@@ -84,6 +96,16 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "baryon_scenes"
+version = "0.1.0"
+dependencies = [
+ "baryon_collision",
+ "baryon_core",
+ "baryon_dynamics",
+ "baryon_math",
 ]
 
 [[package]]
@@ -336,6 +358,10 @@ checksum = "071dfc062690e90b734c0b2273ce72ad0ffa95f0c74596bc250dcfd960262841"
 dependencies = [
  "autocfg",
 ]
+
+[[package]]
+name = "observer_plugin_loader"
+version = "0.1.0"
 
 [[package]]
 name = "once_cell"

@@ -1,0 +1,6 @@
+[package]
+name = "observer_plugin_loader"
+description = "Isolated FFI dynamic library loader for Observer physics engine plugins (matches observer/plugin_abi.h)."
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"

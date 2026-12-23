@@ -5,11 +5,13 @@
 
 #![forbid(unsafe_code)]
 
+mod backend;
 mod mochi_bridge;
 mod render_worker;
 mod renderer;
 mod scenes;
 mod sim;
+mod step_chart;
 mod viewport;
 mod zen_bar;
 
@@ -19,17 +21,71 @@ use nimbus::core::{Application, MethodTable, ObjectID, UiTree, WidgetRegistry, W
 use nimbus::ext::gizmo::{CameraViewPreset, GizmoCamera, OrientationGizmo, Rad, Vec3 as GizmoVec3};
 use nimbus::math::Color;
 use nimbus::theme::{ElevationTokens, Monet, RadiusTokens, StrokeTokens, Theme, ThemeSubscription};
-use nimbus::ui::{Button, MultiProgressBar, ProgressSegment, SpinBox, Switch, Text, Toast};
+use nimbus::ui::{Button, MultiProgressBar, ProgressSegment, Slider, SpinBox, Switch, Text, Toast};
 use render_worker::{RenderSignal, spawn_render_thread};
 use renderer::{ColorMode, RenderFrameData};
 use scenes::SceneKind;
 use sim::{CommandSender, PhysicsCommand, UiNotice, spawn_physics_thread};
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, TryLockError, mpsc};
+use step_chart::StepTimeChart;
 use viewport::{ObserverViewportWidget, ViewportShared};
 use zen_bar::{FitWidth, ZenAutoHideBar};
+
+const STEP_HISTORY_CAP: usize = 120;
+
+struct RollingStepStats {
+	samples: VecDeque<f64>,
+	scratch: Vec<f64>,
+}
+
+impl Default for RollingStepStats {
+	fn default() -> Self {
+		Self {
+			samples: VecDeque::with_capacity(STEP_HISTORY_CAP),
+			scratch: Vec::with_capacity(STEP_HISTORY_CAP),
+		}
+	}
+}
+
+impl RollingStepStats {
+	fn push(&mut self, ms: f64) {
+		if self.samples.len() >= STEP_HISTORY_CAP {
+			self.samples.pop_front();
+		}
+		self.samples.push_back(ms);
+	}
+
+	fn reset(&mut self) {
+		self.samples.clear();
+	}
+
+	/// Returns `(avg, p95, max)` in milliseconds over the rolling window.
+	fn summary(&mut self) -> (f64, f64, f64) {
+		if self.samples.is_empty() {
+			return (0.0, 0.0, 0.0);
+		}
+		let mut sum = 0.0;
+		let mut max_val = 0.0_f64;
+		self.scratch.clear();
+		for &v in &self.samples {
+			sum += v;
+			if v > max_val {
+				max_val = v;
+			}
+			self.scratch.push(v);
+		}
+		self.scratch.sort_by(f64::total_cmp);
+		let n = self.scratch.len();
+		let p95_idx = ((n.saturating_sub(1)) as f64 * 0.95).round() as usize;
+		let p95 = self.scratch[p95_idx.min(n - 1)];
+		let avg = sum / n as f64;
+		(avg, p95, max_val)
+	}
+}
 
 #[derive(Default)]
 struct UiLocalState {
@@ -37,6 +93,16 @@ struct UiLocalState {
 	theme_mode: i32,
 	/// 0 = Auto (System), 1 = Ocean, 2 = Amber, 3 = Forest, 4 = Rose
 	palette_idx: i32,
+	/// Active comparison backend index (0 = built-in Baryon; plugins appended dynamically).
+	active_engine: i32,
+	/// 0 = Single, 1 = Ghost, 2 = Split.
+	view_mode: i32,
+	/// Cached vehicle visibility so we only mutate layout when it changes.
+	last_has_vehicle: Option<bool>,
+	/// Cached last step counter so scrubbing/pausing doesn't push duplicate chart samples.
+	last_step_sampled: Option<u64>,
+	step_stats: RollingStepStats,
+	secondary_stats: RollingStepStats,
 }
 
 fn make_monet(palette: i32, is_dark: bool) -> Monet {
@@ -75,9 +141,14 @@ struct UiNodes {
 	viewport_gizmo: Option<ObjectID>,
 	status_badge: Option<ObjectID>,
 	btn_play_pause: Option<ObjectID>,
+	btn_load_engine: Option<ObjectID>,
+	btn_unload_engine: Option<ObjectID>,
 	scene_desc: Option<ObjectID>,
 	speed_label: Option<ObjectID>,
 	bullet_speed_label: Option<ObjectID>,
+	tab_settings: Option<ObjectID>,
+	tab_visuals: Option<ObjectID>,
+	tab_inspector: Option<ObjectID>,
 	sw_sleeping: Option<ObjectID>,
 	sw_speculative: Option<ObjectID>,
 	sw_gyro: Option<ObjectID>,
@@ -87,15 +158,35 @@ struct UiNodes {
 	prof_counts: Option<ObjectID>,
 	prof_manifolds: Option<ObjectID>,
 	prof_total: Option<ObjectID>,
+	prof_rolling: Option<ObjectID>,
+	prof_step_chart: Option<ObjectID>,
 	prof_integrator: Option<ObjectID>,
 	prof_collision: Option<ObjectID>,
 	prof_solver: Option<ObjectID>,
+	vehicle_controls_card: Option<ObjectID>,
+	vehicle_telemetry_card: Option<ObjectID>,
 	veh_throttle_label: Option<ObjectID>,
 	veh_steer_label: Option<ObjectID>,
 	veh_speed: Option<ObjectID>,
 	veh_state: Option<ObjectID>,
 	veh_susp: Option<ObjectID>,
+	timeline_slider: Option<ObjectID>,
+	timeline_frame: Option<ObjectID>,
 	event_lines: [Option<ObjectID>; 10],
+}
+
+fn set_left_tab_visibility(tree: &mut UiTree, nodes: &UiNodes, tab_idx: i32) {
+	if let Some(id) = nodes.tab_settings {
+		tree.set_visible(id, tab_idx == 0);
+	}
+	if let Some(id) = nodes.tab_visuals {
+		tree.set_visible(id, tab_idx == 1);
+	}
+	if let Some(id) = nodes.tab_inspector {
+		tree.set_visible(id, tab_idx == 2);
+	}
+	tree.needs_layout = true;
+	tree.needs_redraw = true;
 }
 
 fn sync_settings_widgets(tree: &mut UiTree, nodes: &UiNodes, s: &SimulationSettings, desc: &str) {
@@ -131,8 +222,27 @@ fn sync_settings_widgets(tree: &mut UiTree, nodes: &UiNodes, s: &SimulationSetti
 	}
 }
 
-fn update_ui_readouts(tree: &mut UiTree, nodes: &UiNodes, frame: &RenderFrameData) {
+fn update_ui_readouts(
+	tree: &mut UiTree,
+	nodes: &UiNodes,
+	frame: &RenderFrameData,
+	ui_state: &mut UiLocalState,
+) {
 	let p = &frame.profile;
+	if ui_state.last_step_sampled != Some(frame.step_counter) && !frame.paused {
+		ui_state.last_step_sampled = Some(frame.step_counter);
+		ui_state.step_stats.push(p.total_ms);
+		if let Some(sp) = frame.secondary_profile {
+			ui_state.secondary_stats.push(sp.total_ms);
+		}
+		if let Some(id) = nodes.prof_step_chart
+			&& let Some(chart) = tree.get_widget_mut::<StepTimeChart>(id)
+		{
+			chart.set_samples(ui_state.step_stats.samples.iter().copied());
+			chart.set_secondary_samples(ui_state.secondary_stats.samples.iter().copied());
+		}
+	}
+	let (avg_ms, p95_ms, max_ms) = ui_state.step_stats.summary();
 	if let Some(id) = nodes.status_badge
 		&& let Some(txt) = tree.get_widget_mut::<Text>(id)
 	{
@@ -160,6 +270,11 @@ fn update_ui_readouts(tree: &mut UiTree, nodes: &UiNodes, frame: &RenderFrameDat
 	{
 		txt.text = format!("Total: {:.3} ms", p.total_ms);
 	}
+	if let Some(id) = nodes.prof_rolling
+		&& let Some(txt) = tree.get_widget_mut::<Text>(id)
+	{
+		txt.text = format!("Avg: {avg_ms:.3} | P95: {p95_ms:.3} | Max: {max_ms:.3} ms");
+	}
 	if let Some(id) = nodes.prof_integrator
 		&& let Some(txt) = tree.get_widget_mut::<Text>(id)
 	{
@@ -174,6 +289,18 @@ fn update_ui_readouts(tree: &mut UiTree, nodes: &UiNodes, frame: &RenderFrameDat
 		&& let Some(txt) = tree.get_widget_mut::<Text>(id)
 	{
 		txt.text = format!("Isl:   {:.3} ms | Solv: {:.3} ms", p.island_ms, p.solver_ms);
+	}
+	let has_vehicle = frame.vehicle_telemetry.is_some();
+	if ui_state.last_has_vehicle != Some(has_vehicle) {
+		ui_state.last_has_vehicle = Some(has_vehicle);
+		if let Some(id) = nodes.vehicle_telemetry_card {
+			tree.set_visible(id, has_vehicle);
+		}
+		if let Some(id) = nodes.vehicle_controls_card {
+			tree.set_visible(id, has_vehicle);
+		}
+		tree.needs_layout = true;
+		tree.needs_redraw = true;
 	}
 	if let Some(vt) = frame.vehicle_telemetry {
 		if let Some(id) = nodes.veh_speed
@@ -198,21 +325,28 @@ fn update_ui_readouts(tree: &mut UiTree, nodes: &UiNodes, frame: &RenderFrameDat
 				vt.compressions[0], vt.compressions[1], vt.compressions[2], vt.compressions[3], vt.max_skid
 			);
 		}
-	} else {
-		if let Some(id) = nodes.veh_speed
-			&& let Some(txt) = tree.get_widget_mut::<Text>(id)
-		{
-			txt.text = "Speed: -- km/h (-- m/s)".to_owned();
-		}
-		if let Some(id) = nodes.veh_state
-			&& let Some(txt) = tree.get_widget_mut::<Text>(id)
-		{
-			txt.text = "No active vehicle in scene".to_owned();
-		}
-		if let Some(id) = nodes.veh_susp
-			&& let Some(txt) = tree.get_widget_mut::<Text>(id)
-		{
-			txt.text = "Comp: [--, --, --, --] | Skid: --".to_owned();
+	}
+	if let Some(id) = nodes.timeline_slider
+		&& let Some(sl) = tree.get_widget_mut::<Slider>(id)
+	{
+		let max_idx = frame.timeline_len.saturating_sub(1).max(1) as f32;
+		sl.min = 0.0;
+		sl.max = max_idx;
+		sl.step = Some(1.0);
+		sl.value = (frame.timeline_cursor as f32).clamp(0.0, max_idx);
+	}
+	if let Some(id) = nodes.timeline_frame
+		&& let Some(txt) = tree.get_widget_mut::<Text>(id)
+	{
+		if frame.timeline_len > 0 {
+			txt.text = format!(
+				"Frame {} ({}/{})",
+				frame.step_counter,
+				frame.timeline_cursor + 1,
+				frame.timeline_len
+			);
+		} else {
+			txt.text = format!("Frame {}", frame.step_counter);
 		}
 	}
 	if let Some(id) = nodes.profiler_bar
@@ -242,13 +376,7 @@ fn update_ui_readouts(tree: &mut UiTree, nodes: &UiNodes, frame: &RenderFrameDat
 				.iter()
 				.rev()
 				.nth(slot)
-				.map(|s| {
-					if s.len() > 32 {
-						format!("{}..", &s[..30])
-					} else {
-						s.clone()
-					}
-				})
+				.cloned()
 				.unwrap_or_else(|| " ".to_owned());
 			txt.text = line;
 		}
@@ -273,8 +401,13 @@ fn main() {
 		body_count: 0,
 		joint_count: 0,
 		step_counter: 0,
+		timeline_cursor: 0,
+		timeline_len: 1,
 		paused: false,
 		event_lines: Vec::new(),
+		ghost_bodies: Vec::new(),
+		secondary_profile: None,
+		secondary_name: None,
 	});
 	let latest_frame = Arc::new(Mutex::new(initial_frame));
 	let sim_gen = Arc::new(AtomicU64::new(0));
@@ -293,6 +426,7 @@ fn main() {
 		nimbus::ext::gizmo::register_widgets(&mut registry);
 		registry.register("observer::zen_bar", || Box::new(ZenAutoHideBar::default()));
 		registry.register("observer::fit_width", || Box::new(FitWidth));
+		registry.register("observer::step_chart", || Box::new(StepTimeChart::default()));
 		registry.register("observer::viewport", move || {
 			Box::new(ObserverViewportWidget::new(
 				Arc::clone(&vp_for_widget),
@@ -352,9 +486,14 @@ fn main() {
 		viewport_gizmo: None,
 		status_badge: None,
 		btn_play_pause: None,
+		btn_load_engine: None,
+		btn_unload_engine: None,
 		scene_desc: None,
 		speed_label: None,
 		bullet_speed_label: None,
+		tab_settings: None,
+		tab_visuals: None,
+		tab_inspector: None,
 		sw_sleeping: None,
 		sw_speculative: None,
 		sw_gyro: None,
@@ -364,14 +503,20 @@ fn main() {
 		prof_counts: None,
 		prof_manifolds: None,
 		prof_total: None,
+		prof_rolling: None,
+		prof_step_chart: None,
 		prof_integrator: None,
 		prof_collision: None,
 		prof_solver: None,
+		vehicle_controls_card: None,
+		vehicle_telemetry_card: None,
 		veh_throttle_label: None,
 		veh_steer_label: None,
 		veh_speed: None,
 		veh_state: None,
 		veh_susp: None,
+		timeline_slider: None,
+		timeline_frame: None,
 		event_lines: [None; 10],
 	}));
 
@@ -387,7 +532,87 @@ fn main() {
 	}
 	{
 		let tx = cmd_tx.clone();
-		events.register("ResetScene", move || tx.send(PhysicsCommand::ResetScene));
+		let st = Rc::clone(&ui_state);
+		let tq = tasks.clone();
+		let nc = Rc::clone(&nodes_cell);
+		events.register("ResetScene", move || {
+			{
+				let mut s = st.borrow_mut();
+				s.step_stats.reset();
+				s.secondary_stats.reset();
+				s.last_step_sampled = None;
+			}
+			let chart_id = nc.get().prof_step_chart;
+			tq.push_tree(move |tree| {
+				if let Some(id) = chart_id
+					&& let Some(chart) = tree.get_widget_mut::<StepTimeChart>(id)
+				{
+					chart.clear();
+				}
+			});
+			tx.send(PhysicsCommand::ResetScene);
+		});
+	}
+	{
+		let tx = cmd_tx.clone();
+		events.register("StepBack", move || {
+			tx.send(PhysicsCommand::StepBack);
+		});
+	}
+	{
+		let st = Rc::clone(&ui_state);
+		events.register("SelectEngineBaryon", move || {
+			st.borrow_mut().active_engine = 0;
+		});
+	}
+	{
+		let tx = cmd_tx.clone();
+		events.register("LoadEnginePlugin", move || {
+			let found = backend::discover_plugin_paths(std::path::Path::new("plugins"));
+			if let Some(first) = found.into_iter().next() {
+				tx.send(PhysicsCommand::LoadPlugin(first));
+			} else {
+				tx.send(PhysicsCommand::LoadPlugin(std::path::PathBuf::from("plugins/")));
+			}
+		});
+	}
+	{
+		let tx = cmd_tx.clone();
+		events.register("UnloadEnginePlugin", move || {
+			tx.send(PhysicsCommand::UnloadPlugin);
+		});
+	}
+	{
+		// View mode hook: 0 = Single, 1 = Ghost, 2 = Split.
+		let tx = cmd_tx.clone();
+		let st = Rc::clone(&ui_state);
+		let vp = Arc::clone(&viewport_shared);
+		let sig = Arc::clone(&render_signal);
+		events.register("SetViewMode", move |idx: i32, _label: String| {
+			st.borrow_mut().view_mode = idx;
+			if let Ok(mut shared) = vp.lock() {
+				shared.view_mode = idx;
+			}
+			sig.notify();
+			tx.send(PhysicsCommand::SetViewMode(idx));
+		});
+	}
+	{
+		let tq = tasks.clone();
+		let nc = Rc::clone(&nodes_cell);
+		events.register("SetLeftTab", move |idx: i32, _label: String| {
+			let nodes = nc.get();
+			tq.push_tree(move |tree| {
+				set_left_tab_visibility(tree, &nodes, idx);
+			});
+		});
+	}
+	{
+		let tx = cmd_tx.clone();
+		events.register("ScrubTimeline", move |val: f32| {
+			let idx = val.max(0.0).round() as usize;
+			tx.send(PhysicsCommand::ScrubToIndex(idx));
+		});
 	}
 	{
 		let tx = cmd_tx.clone();
@@ -429,8 +654,24 @@ fn main() {
 	}
 	{
 		let tx = cmd_tx.clone();
+		let st = Rc::clone(&ui_state);
+		let tq = tasks.clone();
+		let nc = Rc::clone(&nodes_cell);
 		events.register("SelectScene", move |idx: usize, _label: String| {
 			if let Some(&scene) = SceneKind::ALL.get(idx) {
+				{
+					let mut s = st.borrow_mut();
+					s.step_stats.reset();
+					s.last_step_sampled = None;
+				}
+				let chart_id = nc.get().prof_step_chart;
+				tq.push_tree(move |tree| {
+					if let Some(id) = chart_id
+						&& let Some(chart) = tree.get_widget_mut::<StepTimeChart>(id)
+					{
+						chart.clear();
+					}
+				});
 				tx.send(PhysicsCommand::SelectScene(scene));
 			}
 		});
@@ -580,6 +821,7 @@ fn main() {
 				shared.opts.color_mode = match idx {
 					1 => ColorMode::SleepActivity,
 					2 => ColorMode::SpeedHeatmap,
+					// 3 = "By Engine" placeholder (uses Default until multi-backend comparison is wired)
 					_ => ColorMode::Default,
 				};
 			}
@@ -632,6 +874,16 @@ fn main() {
 		events.register("ToggleContacts", move |v: bool| {
 			if let Ok(mut shared) = vp.lock() {
 				shared.opts.show_contacts = v;
+			}
+			sig.notify();
+		});
+	}
+	{
+		let vp = Arc::clone(&viewport_shared);
+		let sig = Arc::clone(&render_signal);
+		events.register("ToggleNormals", move |v: bool| {
+			if let Ok(mut shared) = vp.lock() {
+				shared.opts.show_normals = v;
 			}
 			sig.notify();
 		});
@@ -871,9 +1123,14 @@ fn main() {
 		viewport_gizmo: scene.named_nodes.get("viewport_gizmo").copied(),
 		status_badge: scene.named_nodes.get("status_badge").copied(),
 		btn_play_pause: scene.named_nodes.get("btn_play_pause").copied(),
+		btn_load_engine: scene.named_nodes.get("btn_load_engine").copied(),
+		btn_unload_engine: scene.named_nodes.get("btn_unload_engine").copied(),
 		scene_desc: scene.named_nodes.get("scene_desc").copied(),
 		speed_label: scene.named_nodes.get("speed_label").copied(),
 		bullet_speed_label: scene.named_nodes.get("bullet_speed_label").copied(),
+		tab_settings: scene.named_nodes.get("tab_settings").copied(),
+		tab_visuals: scene.named_nodes.get("tab_visuals").copied(),
+		tab_inspector: scene.named_nodes.get("tab_inspector").copied(),
 		sw_sleeping: scene.named_nodes.get("sw_sleeping").copied(),
 		sw_speculative: scene.named_nodes.get("sw_speculative").copied(),
 		sw_gyro: scene.named_nodes.get("sw_gyro").copied(),
@@ -883,14 +1140,20 @@ fn main() {
 		prof_counts: scene.named_nodes.get("prof_counts").copied(),
 		prof_manifolds: scene.named_nodes.get("prof_manifolds").copied(),
 		prof_total: scene.named_nodes.get("prof_total").copied(),
+		prof_rolling: scene.named_nodes.get("prof_rolling").copied(),
+		prof_step_chart: scene.named_nodes.get("prof_step_chart").copied(),
 		prof_integrator: scene.named_nodes.get("prof_integrator").copied(),
 		prof_collision: scene.named_nodes.get("prof_collision").copied(),
 		prof_solver: scene.named_nodes.get("prof_solver").copied(),
+		vehicle_controls_card: scene.named_nodes.get("vehicle_controls_card").copied(),
+		vehicle_telemetry_card: scene.named_nodes.get("vehicle_telemetry_card").copied(),
 		veh_throttle_label: scene.named_nodes.get("veh_throttle_label").copied(),
 		veh_steer_label: scene.named_nodes.get("veh_steer_label").copied(),
 		veh_speed: scene.named_nodes.get("veh_speed").copied(),
 		veh_state: scene.named_nodes.get("veh_state").copied(),
 		veh_susp: scene.named_nodes.get("veh_susp").copied(),
+		timeline_slider: scene.named_nodes.get("timeline_slider").copied(),
+		timeline_frame: scene.named_nodes.get("timeline_frame").copied(),
 		event_lines: [
 			scene.named_nodes.get("ev_0").copied(),
 			scene.named_nodes.get("ev_1").copied(),
@@ -941,6 +1204,31 @@ fn main() {
 						btn.label = if paused { "Play" } else { "Pause" }.to_owned();
 					}
 				}
+				UiNotice::PluginLoaded(eng_name) => {
+					if let Some(id) = nodes.btn_load_engine
+						&& let Some(btn) = window.tree_mut().get_widget_mut::<Button>(id)
+					{
+						btn.label = eng_name;
+					}
+					if let Some(id) = nodes.btn_unload_engine {
+						window.tree_mut().set_visible(id, true);
+					}
+					window.tree_mut().needs_layout = true;
+					window.tree_mut().needs_redraw = true;
+				}
+				UiNotice::PluginUnloaded => {
+					ui_state.borrow_mut().secondary_stats.reset();
+					if let Some(id) = nodes.btn_load_engine
+						&& let Some(btn) = window.tree_mut().get_widget_mut::<Button>(id)
+					{
+						btn.label = "+ Load Engine".to_owned();
+					}
+					if let Some(id) = nodes.btn_unload_engine {
+						window.tree_mut().set_visible(id, false);
+					}
+					window.tree_mut().needs_layout = true;
+					window.tree_mut().needs_redraw = true;
+				}
 				UiNotice::Toast { title, message, kind } => {
 					Toast::builder()
 						.title(title)
@@ -951,8 +1239,9 @@ fn main() {
 			}
 		}
 
-		// Import any newly exported Mochi Vulkan render target (only sent on resize/init).
+		// Import any newly exported Mochi Vulkan render targets (only sent on resize/mode change/init).
 		let mut latest_export = None;
+		let mut latest_sec_export = None;
 		while let Ok(ev) = mochi_rx.try_recv() {
 			match ev {
 				MochiRenderEvent::ExportedTarget {
@@ -962,6 +1251,14 @@ fn main() {
 					height,
 				} => {
 					latest_export = Some((handle, allocation_size, width, height));
+				}
+				MochiRenderEvent::SecondaryExportedTarget {
+					handle,
+					allocation_size,
+					width,
+					height,
+				} => {
+					latest_sec_export = Some((handle, allocation_size, width, height));
 				}
 			}
 		}
@@ -979,6 +1276,23 @@ fn main() {
 				}
 				Err(err) => {
 					eprintln!("Failed to import Mochi viewport texture: {err}");
+				}
+			}
+		}
+		if let Some((handle, allocation_size, width, height)) = latest_sec_export
+			&& let Some(vp_id) = nodes.viewport
+			&& let Some(vp) = window.tree_mut().get_widget_mut::<ObserverViewportWidget>(vp_id)
+		{
+			match vp
+				.secondary_tex
+				.import_target(device, cmd_manager, handle, allocation_size, width, height)
+			{
+				Ok(tex_id) => {
+					vp.secondary_tex_id = Some(tex_id);
+					window.tree_mut().needs_redraw = true;
+				}
+				Err(err) => {
+					eprintln!("Failed to import Mochi secondary viewport texture: {err}");
 				}
 			}
 		}
@@ -1013,7 +1327,20 @@ fn main() {
 					let frame = Arc::clone(&guard);
 					drop(guard);
 					last_ui_sim_gen = cur_sim_gen;
-					update_ui_readouts(window.tree_mut(), &nodes, &frame);
+					let mut st = ui_state.borrow_mut();
+					let split_active = st.view_mode == 2 && frame.secondary_name.is_some();
+					let sec_label = frame.secondary_name.clone().unwrap_or_default();
+					update_ui_readouts(window.tree_mut(), &nodes, &frame, &mut st);
+					drop(st);
+					if let Some(vp_id) = nodes.viewport
+						&& let Some(vp) = window.tree_mut().get_widget_mut::<ObserverViewportWidget>(vp_id)
+					{
+						if vp.split_active != split_active || vp.secondary_label != sec_label {
+							vp.split_active = split_active;
+							vp.secondary_label = sec_label;
+							window.tree_mut().needs_redraw = true;
+						}
+					}
 				}
 				Err(TryLockError::WouldBlock) => {
 					window.tree.needs_redraw = true;
