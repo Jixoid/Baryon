@@ -6,7 +6,7 @@ use super::types::{
 	WARM_START_TANGENT_FACTOR, apply_vel_raw, dir_inv_mass, pair_mut,
 };
 #[cfg(feature = "parallel")]
-use super::types::{AtomicSolverPose, AtomicSolverVel};
+use super::types::{AtomicSolverInvInertia, AtomicSolverPose, AtomicSolverVel};
 use crate::collision_system::ManifoldStore;
 use crate::events::ContactImpulseEvent;
 use baryon_collision::ContactManifold;
@@ -1672,11 +1672,15 @@ pub(super) fn solve_contact_velocity_4wide_atomic(
 	let wa_arr = wa.to_vecs();
 	let vb_arr = vb.to_vecs();
 	let wb_arr = wb.to_vecs();
+	let va_in = [va0, va1, va2, va3];
+	let wa_in = [wa0, wa1, wa2, wa3];
+	let vb_in = [vb0, vb1, vb2, vb3];
+	let wb_in = [wb0, wb1, wb2, wb3];
 	for k in 0..4 {
-		if (batch.dyn_a_bits & (1 << k)) != 0 {
+		if (batch.dyn_a_bits & (1 << k)) != 0 && (va_arr[k] != va_in[k] || wa_arr[k] != wa_in[k]) {
 			atomic_vels[ia[k] as usize].store(va_arr[k], wa_arr[k]);
 		}
-		if (batch.dyn_b_bits & (1 << k)) != 0 {
+		if (batch.dyn_b_bits & (1 << k)) != 0 && (vb_arr[k] != vb_in[k] || wb_arr[k] != wb_in[k]) {
 			atomic_vels[ib[k] as usize].store(vb_arr[k], wb_arr[k]);
 		}
 	}
@@ -2080,10 +2084,10 @@ pub(super) fn solve_contact_velocity_8wide_atomic(
 	let vb_out = vb.to_vecs();
 	let wb_out = wb.to_vecs();
 	for k in 0..8 {
-		if (batch.dyn_a_bits & (1 << k)) != 0 {
+		if (batch.dyn_a_bits & (1 << k)) != 0 && (va_out[k] != va_arr[k] || wa_out[k] != wa_arr[k]) {
 			atomic_vels[ia[k] as usize].store(va_out[k], wa_out[k]);
 		}
-		if (batch.dyn_b_bits & (1 << k)) != 0 {
+		if (batch.dyn_b_bits & (1 << k)) != 0 && (vb_out[k] != vb_arr[k] || wb_out[k] != wb_arr[k]) {
 			atomic_vels[ib[k] as usize].store(vb_out[k], wb_out[k]);
 		}
 	}
@@ -2163,6 +2167,71 @@ pub(super) fn build_ngs_manifold(
 			cp.local_point_b
 		} else {
 			Vec3::new((bb.pose.position + bb.pose.orientation * cp.local_point_b).dot(n), 0.0, 0.0)
+		};
+	}
+
+	if valid_mask == 0 {
+		return None;
+	}
+
+	let inv_mass_a_n = ba.inv_mass_vec * n;
+	let inv_mass_b_n = bb.inv_mass_vec * n;
+	let eff_inv_mass_n = inv_mass_a_n.dot(n) + inv_mass_b_n.dot(n);
+
+	Some(NgsManifold {
+		idx_a: ia as u32,
+		idx_b: ib as u32,
+		normal: n,
+		eff_inv_mass_n,
+		inv_mass_a_n,
+		inv_mass_b_n,
+		local_a,
+		local_b,
+		count: count as u8,
+		valid_mask,
+		dyn_a,
+		dyn_b,
+	})
+}
+
+#[cfg(feature = "parallel")]
+#[inline]
+pub(super) fn build_ngs_manifold_atomic(
+	m: &ContactManifold,
+	ia: usize,
+	ib: usize,
+	ba: &SolverBody,
+	bb: &SolverBody,
+	atomic_poses: &[AtomicSolverPose],
+) -> Option<NgsManifold> {
+	if m.is_trigger_pair || m.contact_count == 0 || ia == ib || (!ba.is_dynamic && !bb.is_dynamic) {
+		return None;
+	}
+	let count = m.contact_count.min(4) as usize;
+	let n = m.normal;
+	let dyn_a = ba.is_dynamic;
+	let dyn_b = bb.is_dynamic;
+	let pose_a = (!dyn_a).then(|| atomic_poses[ia].load());
+	let pose_b = (!dyn_b).then(|| atomic_poses[ib].load());
+	let mut valid_mask = 0u8;
+	let mut local_a = [Vec3::ZERO; 4];
+	let mut local_b = [Vec3::ZERO; 4];
+
+	for i in 0..count {
+		let cp = &m.contacts[i];
+		if cp.penetration < 0.0 {
+			continue;
+		}
+		valid_mask |= 1 << i;
+		local_a[i] = if let Some(pa) = pose_a {
+			Vec3::new((pa.position + pa.orientation * cp.local_point_a).dot(n), 0.0, 0.0)
+		} else {
+			cp.local_point_a
+		};
+		local_b[i] = if let Some(pb) = pose_b {
+			Vec3::new((pb.position + pb.orientation * cp.local_point_b).dot(n), 0.0, 0.0)
+		} else {
+			cp.local_point_b
 		};
 	}
 
@@ -2578,6 +2647,35 @@ pub(super) fn solve_ngs_manifold_atomic(
 	}
 }
 
+#[cfg(feature = "parallel")]
+#[inline]
+pub(super) fn solve_ngs_manifold_atomic_inv_i(
+	nm: &NgsManifold,
+	atomic_poses: &[AtomicSolverPose],
+	inv_inertias: &[AtomicSolverInvInertia],
+) -> bool {
+	if nm.valid_mask == 0 {
+		return false;
+	}
+	let ia = nm.idx_a as usize;
+	let ib = nm.idx_b as usize;
+	let mut pose_a = atomic_poses[ia].load();
+	let mut pose_b = atomic_poses[ib].load();
+	let inv_i_a = inv_inertias[ia].load();
+	let inv_i_b = inv_inertias[ib].load();
+	if solve_ngs_manifold_core(nm, &mut pose_a, &inv_i_a, &mut pose_b, &inv_i_b) {
+		if nm.dyn_a {
+			atomic_poses[ia].store(pose_a);
+		}
+		if nm.dyn_b {
+			atomic_poses[ib].store(pose_b);
+		}
+		true
+	} else {
+		false
+	}
+}
+
 // ============================================================================
 // 4-Wide & 8-Wide SIMD NGS Contact Batches
 // ============================================================================
@@ -2887,6 +2985,16 @@ pub(super) struct NgsBatch4 {
 
 impl NgsBatch4 {
 	pub(super) fn pack(nms: [&NgsManifold; 4], inv_inertias: &[SymMat3]) -> Self {
+		Self::pack_with(nms, |i| inv_inertias[i])
+	}
+
+	#[cfg(feature = "parallel")]
+	pub(super) fn pack_atomic(nms: [&NgsManifold; 4], inv_inertias: &[AtomicSolverInvInertia]) -> Self {
+		Self::pack_with(nms, |i| inv_inertias[i].load())
+	}
+
+	#[inline]
+	fn pack_with(nms: [&NgsManifold; 4], inv_i: impl Fn(usize) -> SymMat3) -> Self {
 		let idx_a = nms.map(|m| m.idx_a);
 		let idx_b = nms.map(|m| m.idx_b);
 		let mut dyn_a_bits = 0u8;
@@ -2928,8 +3036,8 @@ impl NgsBatch4 {
 			inv_mass_b_n: Vec3x4::from_vecs(nms.map(|m| m.inv_mass_b_n)),
 			local_a,
 			local_b,
-			inv_i_a: SymMat3x4::from_mats(idx_a.map(|i| inv_inertias[i as usize])),
-			inv_i_b: SymMat3x4::from_mats(idx_b.map(|i| inv_inertias[i as usize])),
+			inv_i_a: SymMat3x4::from_mats(idx_a.map(|i| inv_i(i as usize))),
+			inv_i_b: SymMat3x4::from_mats(idx_b.map(|i| inv_i(i as usize))),
 		}
 	}
 }
@@ -2957,6 +3065,16 @@ pub(super) struct NgsBatch8 {
 
 impl NgsBatch8 {
 	pub(super) fn pack(nms: [&NgsManifold; 8], inv_inertias: &[SymMat3]) -> Self {
+		Self::pack_with(nms, |i| inv_inertias[i])
+	}
+
+	#[cfg(feature = "parallel")]
+	pub(super) fn pack_atomic(nms: [&NgsManifold; 8], inv_inertias: &[AtomicSolverInvInertia]) -> Self {
+		Self::pack_with(nms, |i| inv_inertias[i].load())
+	}
+
+	#[inline]
+	fn pack_with(nms: [&NgsManifold; 8], inv_i: impl Fn(usize) -> SymMat3) -> Self {
 		let idx_a = nms.map(|m| m.idx_a);
 		let idx_b = nms.map(|m| m.idx_b);
 		let mut dyn_a_bits = 0u8;
@@ -2998,8 +3116,8 @@ impl NgsBatch8 {
 			inv_mass_b_n: Vec3x8::from_vecs(nms.map(|m| m.inv_mass_b_n)),
 			local_a,
 			local_b,
-			inv_i_a: SymMat3x8::from_mats(idx_a.map(|i| inv_inertias[i as usize])),
-			inv_i_b: SymMat3x8::from_mats(idx_b.map(|i| inv_inertias[i as usize])),
+			inv_i_a: SymMat3x8::from_mats(idx_a.map(|i| inv_i(i as usize))),
+			inv_i_b: SymMat3x8::from_mats(idx_b.map(|i| inv_i(i as usize))),
 		}
 	}
 }

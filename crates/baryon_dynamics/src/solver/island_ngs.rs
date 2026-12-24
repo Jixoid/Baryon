@@ -17,7 +17,7 @@ use baryon_math::{Pose, SymMat3};
 use bumpalo::collections::Vec as BumpVec;
 
 #[cfg(feature = "parallel")]
-use super::coloring::{MIN_RAYON_BUCKET_SIZE, MIN_RAYON_CHUNK_SIZE};
+use super::coloring::{MIN_COOP_BUCKET_SIZE, MIN_RAYON_BUCKET_SIZE, MIN_RAYON_CHUNK_SIZE};
 #[cfg(feature = "parallel")]
 use super::contact::{solve_ngs_batch4_atomic, solve_ngs_batch8_atomic, solve_ngs_manifold_atomic};
 #[cfg(feature = "parallel")]
@@ -172,7 +172,7 @@ pub(super) fn solve_islands_positions_ngs(
 			let chunk = active_works.len().div_ceil(thread_count * 2).max(1);
 			active_works.par_chunks_mut(chunk).for_each(|batch| {
 				for work in batch {
-					if !is_large_ngs_island(work, active_constraint_count, thread_count) {
+					if !work.fused_vel_and_ngs && !is_large_ngs_island(work, active_constraint_count, thread_count) {
 						sync_island_poses(work, storage);
 						solve_single_island_positions_ngs(
 							work,
@@ -188,7 +188,7 @@ pub(super) fn solve_islands_positions_ngs(
 			});
 		} else if small_count > 0 {
 			for work in active_works.iter_mut() {
-				if !is_large_ngs_island(work, active_constraint_count, thread_count) {
+				if !work.fused_vel_and_ngs && !is_large_ngs_island(work, active_constraint_count, thread_count) {
 					sync_island_poses(work, storage);
 					solve_single_island_positions_ngs(
 						work,
@@ -205,7 +205,7 @@ pub(super) fn solve_islands_positions_ngs(
 
 		if large_count > 0 {
 			for work in active_works.iter_mut() {
-				if is_large_ngs_island(work, active_constraint_count, thread_count) {
+				if !work.fused_vel_and_ngs && is_large_ngs_island(work, active_constraint_count, thread_count) {
 					sync_island_poses(work, storage);
 					solve_single_island_positions_ngs(
 						work,
@@ -223,6 +223,9 @@ pub(super) fn solve_islands_positions_ngs(
 	}
 
 	for work in active_works.iter_mut() {
+		if work.fused_vel_and_ngs {
+			continue;
+		}
 		sync_island_poses(work, storage);
 		solve_single_island_positions_ngs(
 			work,
@@ -452,7 +455,11 @@ pub(super) fn solve_single_island_positions_ngs(
 			&& thread_count > 1
 			&& contact_colors.max_bucket_len >= MIN_RAYON_BUCKET_SIZE
 		{
-			let num_workers = thread_count.min(rayon::current_num_threads()).max(1);
+			let max_useful_workers = (contact_colors.max_bucket_len / 128).clamp(1, 6);
+			let num_workers = thread_count
+				.min(rayon::current_num_threads())
+				.min(max_useful_workers)
+				.max(1);
 			if num_workers > 1 {
 				let mut atomic_poses = core::mem::take(&mut work.atomic_poses);
 				if atomic_poses.len() < poses.len() {
@@ -463,7 +470,10 @@ pub(super) fn solve_single_island_positions_ngs(
 				}
 
 				let ranges = &contact_colors.ranges;
-				let tail_split = ranges.iter().rposition(|&(s, e)| e - s >= 32).map_or(0, |i| i + 1);
+				let tail_split = ranges
+					.iter()
+					.rposition(|&(s, e)| e - s >= MIN_COOP_BUCKET_SIZE)
+					.map_or(0, |i| i + 1);
 				let num_buckets = ranges.len();
 				let barrier = SpinBarrier::new(num_workers);
 				let barrier_ref = &barrier;

@@ -6,6 +6,10 @@ pub(crate) const COLORING_THRESHOLD: usize = 128;
 pub(super) const MIN_RAYON_BUCKET_SIZE: usize = 128;
 #[cfg(feature = "parallel")]
 pub(super) const MIN_RAYON_CHUNK_SIZE: usize = 32;
+/// Minimum color bucket size to participate in cooperative `SpinBarrier` passes.
+/// Trailing buckets smaller than this are merged into worker 0's deterministic serial tail.
+#[cfg(feature = "parallel")]
+pub(super) const MIN_COOP_BUCKET_SIZE: usize = 48;
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ColorBuckets {

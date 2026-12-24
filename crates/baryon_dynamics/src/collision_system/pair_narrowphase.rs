@@ -10,6 +10,7 @@ use baryon_core::{BodyPairKey, BodyType, PhysicsConstants};
 use baryon_math::{Vec3, try_normalize_vec3};
 
 const CACHE_MAX_AGE: u8 = 4;
+const CACHE_MAX_AGE_STATIC_TERRAIN: u8 = 8;
 const CACHE_MAX_REL_POS_SQ: f32 = 0.0015 * 0.0015;
 // sin(0.025 * 0.5)^2, exact non-transcendental angular delta threshold (~1.4 deg).
 const CACHE_MAX_REL_ROT_SIN_HALF_SQ: f32 = 1.562_418_6e-4;
@@ -21,8 +22,9 @@ fn try_reuse_cached_manifold(
 	old: &ContactManifold,
 	body_a: BodyView<'_>,
 	body_b: BodyView<'_>,
+	max_cache_age: u8,
 ) -> Option<ContactManifold> {
-	if old.cache_age >= CACHE_MAX_AGE
+	if old.cache_age >= max_cache_age
 		|| old.contact_count == 0
 		|| old.is_trigger_pair
 		|| body_a.collider.is_trigger
@@ -141,10 +143,15 @@ pub(super) fn process_single_pair<M: ManifoldLookup>(
 
 	let is_comp_a = matches!(body_a.collider.shape, Shape::Compound(_));
 	let is_comp_b = matches!(body_b.collider.shape, Shape::Compound(_));
+	let max_cache_age = if is_mesh_a || is_mesh_b || is_hf_a || is_hf_b {
+		CACHE_MAX_AGE_STATIC_TERRAIN
+	} else {
+		CACHE_MAX_AGE
+	};
 
 	let old_opt = old_manifolds.get_manifold(&pair);
 	if let Some(old) = old_opt
-		&& let Some(reused) = try_reuse_cached_manifold(pair, old, body_a, body_b)
+		&& let Some(reused) = try_reuse_cached_manifold(pair, old, body_a, body_b, max_cache_age)
 	{
 		if reused.penetration > PhysicsConstants::WAKE_PENETRATION_THRESHOLD {
 			slot.mark_wake(pair.0, pair.1);
@@ -171,7 +178,7 @@ pub(super) fn process_single_pair<M: ManifoldLookup>(
 	if let Some(ref mut manifold) = slot.manifold
 		&& !manifold.is_trigger_pair
 		&& manifold.contact_count > 0
-		&& manifold.cache_age < CACHE_MAX_AGE
+		&& manifold.cache_age < max_cache_age
 	{
 		let (ba, bb) = if manifold.body_a == pair.0 {
 			(body_a, body_b)
@@ -565,22 +572,22 @@ mod tests {
 
 		// 3. Separation beyond -speculative_margin (-0.002 m) fails cache validation.
 		rec_b.pose = Pose::new(Vec3::new(0.0, 1.005, 0.0), Quat::IDENTITY);
-		assert!(try_reuse_cached_manifold(pair, &m0, make_view(h_a, &rec_a), make_view(h_b, &rec_b)).is_none());
+		assert!(try_reuse_cached_manifold(pair, &m0, make_view(h_a, &rec_a), make_view(h_b, &rec_b), CACHE_MAX_AGE).is_none());
 
 		// 4. Tangential drift >= 2 mm fails cache validation even if relative threshold were bypassed.
 		let mut m_high_rel = m0.clone();
 		rec_b.pose = Pose::new(Vec3::new(0.0021, 0.99, 0.0), Quat::IDENTITY);
 		m_high_rel.prev_rel_pos = Vec3::new(0.0021, 0.99, 0.0);
-		assert!(try_reuse_cached_manifold(pair, &m_high_rel, make_view(h_a, &rec_a), make_view(h_b, &rec_b)).is_none());
+		assert!(try_reuse_cached_manifold(pair, &m_high_rel, make_view(h_a, &rec_a), make_view(h_b, &rec_b), CACHE_MAX_AGE).is_none());
 
 		// 5. Trigger pair never reuses cache.
 		rec_b.pose = Pose::new(Vec3::new(0.0, 0.99, 0.0), Quat::IDENTITY);
 		rec_a.collider.is_trigger = true;
-		assert!(try_reuse_cached_manifold(pair, &m0, make_view(h_a, &rec_a), make_view(h_b, &rec_b)).is_none());
+		assert!(try_reuse_cached_manifold(pair, &m0, make_view(h_a, &rec_a), make_view(h_b, &rec_b), CACHE_MAX_AGE).is_none());
 		rec_a.collider.is_trigger = false;
 
 		// 6. Shape revision mismatch invalidates cache.
 		rec_b.collider.shape_revision = 1;
-		assert!(try_reuse_cached_manifold(pair, &m0, make_view(h_a, &rec_a), make_view(h_b, &rec_b)).is_none());
+		assert!(try_reuse_cached_manifold(pair, &m0, make_view(h_a, &rec_a), make_view(h_b, &rec_b), CACHE_MAX_AGE).is_none());
 	}
 }

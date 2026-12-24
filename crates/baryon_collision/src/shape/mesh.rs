@@ -373,8 +373,31 @@ impl StaticMeshData {
 		self.query_triangles_with_edges(target_aabb, |tri, _| callback(tri));
 	}
 
+	/// Returns the triangle and active-edge bitmask at `tri_id`, if valid.
+	#[inline]
+	#[must_use]
+	pub fn triangle_with_edges(&self, tri_id: u32) -> Option<(&Triangle, u8)> {
+		self.triangles
+			.get(tri_id as usize)
+			.map(|td| (&td.tri, td.active_edges))
+	}
+
+	/// Returns the triangle, its AABB, and active-edge bitmask at `tri_id`, if valid.
+	#[inline]
+	#[must_use]
+	pub fn triangle_bounds_with_edges(&self, tri_id: u32) -> Option<(&Aabb, &Triangle, u8)> {
+		self.triangles
+			.get(tri_id as usize)
+			.map(|td| (&td.bounds, &td.tri, td.active_edges))
+	}
+
 	/// Visits all triangles intersecting `target_aabb`, providing each triangle's active-edge bitmask.
 	pub fn query_triangles_with_edges(&self, target_aabb: &Aabb, mut callback: impl FnMut(&Triangle, u8)) {
+		self.query_triangles_with_edges_indexed(target_aabb, |_, tri, edges| callback(tri, edges));
+	}
+
+	/// Visits all triangles intersecting `target_aabb`, providing each triangle's index and active-edge bitmask.
+	pub fn query_triangles_with_edges_indexed(&self, target_aabb: &Aabb, mut callback: impl FnMut(u32, &Triangle, u8)) {
 		if self.nodes.is_empty() || !self.bounds.intersects(target_aabb) {
 			return;
 		}
@@ -401,9 +424,10 @@ impl StaticMeshData {
 				let leaf = &self.leaves[node.children[lane] as usize];
 				let start = leaf.tri_start as usize;
 				let end = start + leaf.tri_count as usize;
-				for td in &self.triangles[start..end] {
+				for idx in start..end {
+					let td = &self.triangles[idx];
 					if td.bounds.intersects(target_aabb) {
-						callback(&td.tri, td.active_edges);
+						callback(idx as u32, &td.tri, td.active_edges);
 					}
 				}
 			}

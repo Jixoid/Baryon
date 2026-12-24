@@ -24,6 +24,8 @@ use contact::{
 	writeback_contact_batches8_range, writeback_contact_manifold_to_store,
 };
 use island_ngs::solve_islands_positions_ngs;
+#[cfg(feature = "parallel")]
+use island_velocity::FusedNgsContext;
 use island_velocity::{apply_body_cleanup, solve_single_island_velocities};
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
@@ -99,6 +101,8 @@ pub(crate) struct SolverWorkspace {
 	works: Vec<IslandWork>,
 	active_work_count: usize,
 	active_constraint_count: usize,
+	fused_body_mask: Vec<bool>,
+	has_fused_islands: bool,
 	last_profile: SolverProfile,
 }
 
@@ -109,6 +113,14 @@ impl SolverWorkspace {
 
 	pub(crate) const fn last_profile(&self) -> &SolverProfile {
 		&self.last_profile
+	}
+
+	pub(crate) const fn has_fused_islands(&self) -> bool {
+		self.has_fused_islands
+	}
+
+	pub(crate) fn fused_body_mask(&self) -> &[bool] {
+		&self.fused_body_mask
 	}
 
 	pub(crate) fn clear(&mut self) {
@@ -129,6 +141,8 @@ impl SolverWorkspace {
 		}
 		self.active_work_count = 0;
 		self.active_constraint_count = 0;
+		self.fused_body_mask.clear();
+		self.has_fused_islands = false;
 		self.last_profile = SolverProfile::default();
 	}
 
@@ -800,10 +814,12 @@ impl SolverWorkspace {
 		joint_handles: &[JointHandle],
 		delta_time: f32,
 		velocity_iterations: usize,
+		position_iterations: usize,
 		thread_count: usize,
 		out_break_events: &mut Vec<JointBreakEvent>,
 		mut out_impulse_events: Option<&mut Vec<ContactImpulseEvent>>,
 	) {
+		self.has_fused_islands = false;
 		let t_prep0 = Instant::now();
 		self.bucket_island_constraints(storage, island_count, dense_to_island, manifolds, joints, joint_handles);
 		self.last_profile.prepare_ms += t_prep0.elapsed().as_secs_f64() * 1000.0;
@@ -893,6 +909,7 @@ impl SolverWorkspace {
 											velocity_iterations,
 											1,
 											false,
+											None,
 										);
 									}
 								}
@@ -922,6 +939,7 @@ impl SolverWorkspace {
 										velocity_iterations,
 										inner_threads,
 										allow_coop,
+										None,
 									);
 								}
 							}
@@ -942,6 +960,11 @@ impl SolverWorkspace {
 									joints_ref,
 									thread_count,
 								);
+								let fused_ctx = js_ids.is_empty().then_some(FusedNgsContext {
+									masses_cold: &storage.masses_cold,
+									states: &storage.states,
+									position_iterations,
+								});
 								solve_single_island_velocities(
 									work,
 									store_slice,
@@ -949,6 +972,7 @@ impl SolverWorkspace {
 									velocity_iterations,
 									thread_count,
 									true,
+									fused_ctx,
 								);
 							}
 						}
@@ -965,6 +989,11 @@ impl SolverWorkspace {
 							joints_ref,
 							thread_count,
 						);
+						let fused_ctx = (thread_count > 1 && js_ids.is_empty()).then_some(FusedNgsContext {
+							masses_cold: &storage.masses_cold,
+							states: &storage.states,
+							position_iterations,
+						});
 						solve_single_island_velocities(
 							work,
 							store_slice,
@@ -972,6 +1001,7 @@ impl SolverWorkspace {
 							velocity_iterations,
 							thread_count,
 							true,
+							fused_ctx,
 						);
 					}
 				}
@@ -1003,7 +1033,11 @@ impl SolverWorkspace {
 		self.last_profile.velocity_solve_ms += t_vel0.elapsed().as_secs_f64() * 1000.0;
 
 		let mut vel_coloring_ms = 0.0_f64;
+		let mut any_fused = false;
 		for work in active_works.iter() {
+			if work.fused_vel_and_ngs {
+				any_fused = true;
+			}
 			if parallel_islands {
 				vel_coloring_ms = vel_coloring_ms.max(work.last_vel_coloring_ms);
 			} else {
@@ -1015,6 +1049,12 @@ impl SolverWorkspace {
 			}
 		}
 		self.last_profile.coloring_ms += vel_coloring_ms;
+		self.has_fused_islands = any_fused;
+		if any_fused {
+			let n = storage.poses.len();
+			self.fused_body_mask.clear();
+			self.fused_body_mask.resize(n, false);
+		}
 
 		let t_wb0 = Instant::now();
 		for g in small_groups.iter() {
@@ -1042,15 +1082,32 @@ impl SolverWorkspace {
 		}
 
 		for work in active_works.iter_mut() {
-			for ((sb, &(_, d)), v) in work
-				.bodies
-				.iter()
-				.zip(work.body_sources.iter())
-				.zip(work.vels.iter())
-			{
-				if sb.is_dynamic {
-					storage.motions_hot[d].linear_velocity = v.linear;
-					storage.motions_hot[d].angular_velocity = v.angular;
+			if work.fused_vel_and_ngs {
+				for ((sb, &(_, d)), v) in work
+					.bodies
+					.iter()
+					.zip(work.body_sources.iter())
+					.zip(work.vels.iter())
+				{
+					if sb.is_dynamic {
+						storage.motions_hot[d].linear_velocity = v.linear;
+						storage.motions_hot[d].angular_velocity = v.angular;
+						storage.poses[d] = sb.pose;
+						storage.masses_hot[d].inverse_inertia_tensor = sb.inv_inertia;
+						self.fused_body_mask[d] = true;
+					}
+				}
+			} else {
+				for ((sb, &(_, d)), v) in work
+					.bodies
+					.iter()
+					.zip(work.body_sources.iter())
+					.zip(work.vels.iter())
+				{
+					if sb.is_dynamic {
+						storage.motions_hot[d].linear_velocity = v.linear;
+						storage.motions_hot[d].angular_velocity = v.angular;
+					}
 				}
 			}
 
@@ -1060,7 +1117,9 @@ impl SolverWorkspace {
 				let num_buckets = work.worker_tail_ranges.len();
 				for b_idx in 0..num_buckets {
 					for tid in 0..num_workers {
-						let r = work.worker_bucket_ranges[tid][b_idx];
+						let Some(&r) = work.worker_bucket_ranges[tid].get(b_idx) else {
+							continue;
+						};
 						writeback_contact_batches8_range(
 							&work.worker_batches8[tid],
 							r.b8_start..r.b8_end,
@@ -1251,7 +1310,7 @@ impl SolverWorkspace {
 			}
 		}
 		for work in active_works.iter() {
-			if !work.ngs_modified {
+			if !work.ngs_modified || work.fused_vel_and_ngs {
 				continue;
 			}
 			for (sb, &(_, d)) in work.bodies.iter().zip(work.body_sources.iter()) {

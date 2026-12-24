@@ -378,6 +378,7 @@ impl PhysicsWorld {
 					&self.joint_handles,
 					sub_dt,
 					settings.velocity_iterations,
+					settings.position_iterations,
 					settings.thread_count,
 					&mut self.last_joint_break_events,
 					impulse_events,
@@ -386,7 +387,16 @@ impl PhysicsWorld {
 
 				// 6. Position integration.
 				let t_pos0 = Instant::now();
-				integrate_positions(&mut self.storage, sub_dt, settings.thread_count);
+				if self.solver_workspace.has_fused_islands() {
+					crate::integrator::integrate_positions_except(
+						&mut self.storage,
+						self.solver_workspace.fused_body_mask(),
+						sub_dt,
+						settings.thread_count,
+					);
+				} else {
+					integrate_positions(&mut self.storage, sub_dt, settings.thread_count);
+				}
 				profile.integrator_ms += elapsed_ms(t_pos0);
 
 				// 6b. Post-integration NGS & Newton-PCG pose projection.

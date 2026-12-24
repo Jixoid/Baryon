@@ -85,6 +85,12 @@ pub struct ContactManifold {
 	/// Consecutive steps this manifold has been reused from cache without a full refresh.
 	#[cfg_attr(feature = "serde", serde(default))]
 	pub cache_age: u8,
+	/// Cached static mesh triangle indices from the previous refresh for temporal warm-start.
+	#[cfg_attr(feature = "serde", serde(default))]
+	pub cached_tri_ids: [u32; 4],
+	/// Number of valid entries in `cached_tri_ids`.
+	#[cfg_attr(feature = "serde", serde(default))]
+	pub cached_tri_count: u8,
 }
 
 impl ContactManifold {
@@ -116,6 +122,8 @@ impl ContactManifold {
 			cached_shape_rev_a: 0,
 			cached_shape_rev_b: 0,
 			cache_age: 0,
+			cached_tri_ids: [u32::MAX; 4],
+			cached_tri_count: 0,
 		}
 	}
 

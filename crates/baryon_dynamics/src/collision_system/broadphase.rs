@@ -281,11 +281,24 @@ struct StaticBroadphaseMeta {
 	world_aabb: Aabb,
 }
 
+const STATIC_QUERY_CACHE_MARGIN: f32 = 0.15;
+
+#[derive(Debug, Default)]
+struct StaticQueryCacheEntry {
+	handle: BodyHandle,
+	epoch: u32,
+	fat_aabb: Aabb,
+	hits: Vec<u32>,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct BroadphaseWorkspace {
 	slot_to_dense: Vec<u32>,
 	static_slot_to_dense: Vec<u32>,
 	static_meta: Vec<StaticBroadphaseMeta>,
+	static_cache_epoch: u32,
+	static_query_cache: Vec<StaticQueryCacheEntry>,
+	static_miss_chunks: Vec<Vec<(u32, BodyHandle, Aabb, Vec<u32>)>>,
 	pub(crate) static_meta_valid: bool,
 	meta: Vec<BroadphaseBodyMeta>,
 	dirty_updates: Vec<BvhDirtyUpdate>,
@@ -301,6 +314,14 @@ impl BroadphaseWorkspace {
 		self.slot_to_dense.clear();
 		self.static_slot_to_dense.clear();
 		self.static_meta.clear();
+		self.static_cache_epoch = self.static_cache_epoch.wrapping_add(1).max(1);
+		for c in &mut self.static_query_cache {
+			c.epoch = 0;
+			c.hits.clear();
+		}
+		for mc in &mut self.static_miss_chunks {
+			mc.clear();
+		}
 		self.static_meta_valid = false;
 		self.meta.clear();
 		self.dirty_updates.clear();
@@ -316,6 +337,7 @@ impl BroadphaseWorkspace {
 	#[inline]
 	pub(crate) fn invalidate_static_meta(&mut self) {
 		self.static_meta_valid = false;
+		self.static_cache_epoch = self.static_cache_epoch.wrapping_add(1).max(1);
 	}
 
 	pub(crate) fn ensure_static_meta(&mut self, storage: &BodyStorage) {
@@ -530,6 +552,9 @@ fn query_broadphase_one(
 	slot_to_dense: &[u32],
 	static_meta: &[StaticBroadphaseMeta],
 	static_slot_to_dense: &[u32],
+	static_query_cache: &[StaticQueryCacheEntry],
+	static_cache_epoch: u32,
+	static_misses: &mut Vec<(u32, BodyHandle, Aabb, Vec<u32>)>,
 	non_static_handles: &[BodyHandle],
 	storage: &BodyStorage,
 	static_bvh: &DynamicBvh<BodyHandle>,
@@ -537,47 +562,92 @@ fn query_broadphase_one(
 	out: &mut Vec<BodyPairKey>,
 ) {
 	let ma = &meta[dense_a];
-	dynamic_bvh.query_aabb_4wide(&ma.query_aabb, |other| {
-		if other == ma.handle {
-			return;
-		}
-		let Some(dense_b) = resolve_dense_idx(other, meta, slot_to_dense, non_static_handles) else {
-			return;
-		};
-		let mb = &meta[dense_b];
-		if !mb.is_valid {
-			return;
-		}
-		if mb.is_active_moving && ma.handle > mb.handle {
-			return;
-		}
-		if !ma.filter.collides_with(mb.filter) {
-			return;
-		}
-		if !ma.query_aabb.intersects(&mb.query_aabb) {
-			return;
-		}
-		out.push(BodyPairKey::new(ma.handle, mb.handle));
-	});
+	if !slot_to_dense.is_empty() {
+		dynamic_bvh.query_aabb_4wide(&ma.query_aabb, |other| {
+			if other == ma.handle {
+				return;
+			}
+			let slot_idx = (other.data().as_ffi() & 0xFFFF_FFFF) as usize;
+			let Some(&dense) = slot_to_dense.get(slot_idx) else {
+				return;
+			};
+			if dense == u32::MAX {
+				return;
+			}
+			let Some(mb) = meta.get(dense as usize) else {
+				return;
+			};
+			if mb.handle != other || !mb.is_valid {
+				return;
+			}
+			if mb.is_active_moving && ma.handle > mb.handle {
+				return;
+			}
+			if !ma.filter.collides_with(mb.filter) || !ma.query_aabb.intersects(&mb.query_aabb) {
+				return;
+			}
+			out.push(BodyPairKey::new(ma.handle, mb.handle));
+		});
+	} else {
+		dynamic_bvh.query_aabb_4wide(&ma.query_aabb, |other| {
+			if other == ma.handle {
+				return;
+			}
+			let Ok(dense_b) = non_static_handles.binary_search(&other) else {
+				return;
+			};
+			let mb = &meta[dense_b];
+			if !mb.is_valid {
+				return;
+			}
+			if mb.is_active_moving && ma.handle > mb.handle {
+				return;
+			}
+			if !ma.filter.collides_with(mb.filter) || !ma.query_aabb.intersects(&mb.query_aabb) {
+				return;
+			}
+			out.push(BodyPairKey::new(ma.handle, mb.handle));
+		});
+	}
 	if !static_bvh.is_empty() {
-		static_bvh.query_aabb_4wide(&ma.query_aabb, |other| {
-			if !static_slot_to_dense.is_empty() {
-				let slot_idx = (other.data().as_ffi() & 0xFFFF_FFFF) as usize;
-				let Some(&idx) = static_slot_to_dense.get(slot_idx) else {
-					return;
-				};
-				if idx == u32::MAX {
-					return;
+		if !static_slot_to_dense.is_empty() {
+			if let Some(cache) = static_query_cache.get(dense_a)
+				&& cache.epoch == static_cache_epoch
+				&& cache.handle == ma.handle
+				&& cache.fat_aabb.contains(&ma.query_aabb)
+			{
+				for &idx in &cache.hits {
+					let sm = &static_meta[idx as usize];
+					if !ma.filter.collides_with(sm.filter) || !ma.query_aabb.intersects(&sm.world_aabb) {
+						continue;
+					}
+					out.push(BodyPairKey::new(ma.handle, sm.handle));
 				}
-				let sm = &static_meta[idx as usize];
-				if sm.handle != other {
-					return;
-				}
-				if !ma.filter.collides_with(sm.filter) || !ma.query_aabb.intersects(&sm.world_aabb) {
-					return;
-				}
-				out.push(BodyPairKey::new(ma.handle, other));
 			} else {
+				let fat = ma.query_aabb.expanded(Vec3::splat(STATIC_QUERY_CACHE_MARGIN));
+				let mut hits = Vec::new();
+				static_bvh.query_aabb_4wide(&fat, |other| {
+					let slot_idx = (other.data().as_ffi() & 0xFFFF_FFFF) as usize;
+					let Some(&idx) = static_slot_to_dense.get(slot_idx) else {
+						return;
+					};
+					if idx == u32::MAX {
+						return;
+					}
+					let sm = &static_meta[idx as usize];
+					if sm.handle != other {
+						return;
+					}
+					hits.push(idx);
+					if !ma.filter.collides_with(sm.filter) || !ma.query_aabb.intersects(&sm.world_aabb) {
+						return;
+					}
+					out.push(BodyPairKey::new(ma.handle, other));
+				});
+				static_misses.push((dense_a as u32, ma.handle, fat, hits));
+			}
+		} else {
+			static_bvh.query_aabb_4wide(&ma.query_aabb, |other| {
 				let Some(sd_b) = storage.dense_index(other) else {
 					return;
 				};
@@ -597,8 +667,8 @@ fn query_broadphase_one(
 					return;
 				}
 				out.push(BodyPairKey::new(ma.handle, other));
-			}
-		});
+			});
+		}
 	}
 }
 
@@ -885,29 +955,44 @@ pub(crate) fn collect_broadphase_pairs(
 		return;
 	}
 	workspace.ensure_static_meta(storage);
+	if workspace.static_cache_epoch == 0 {
+		workspace.static_cache_epoch = 1;
+	}
+	if workspace.static_query_cache.len() < workspace.meta.len() {
+		workspace
+			.static_query_cache
+			.resize_with(workspace.meta.len(), StaticQueryCacheEntry::default);
+	}
 
 	#[cfg(feature = "parallel")]
 	if thread_count > 1 && workspace.active_indices.len() >= BROADPHASE_QUERY_PAR_THRESHOLD {
 		let chunk_size = workspace
 			.active_indices
 			.len()
-			.div_ceil(thread_count.max(1) * 4)
-			.clamp(16, 256);
+			.div_ceil(thread_count.max(1) * 2)
+			.clamp(32, 512);
 		let num_chunks = workspace.active_indices.len().div_ceil(chunk_size);
 		if workspace.pair_chunks.len() < num_chunks {
 			workspace.pair_chunks.resize_with(num_chunks, Vec::new);
+		}
+		if workspace.static_miss_chunks.len() < num_chunks {
+			workspace.static_miss_chunks.resize_with(num_chunks, Vec::new);
 		}
 		let meta = &workspace.meta;
 		let slot_to_dense = &workspace.slot_to_dense;
 		let static_meta = &workspace.static_meta;
 		let static_slot_to_dense = &workspace.static_slot_to_dense;
+		let static_query_cache = &workspace.static_query_cache;
+		let static_cache_epoch = workspace.static_cache_epoch;
 		let active_indices = &workspace.active_indices;
 		active_indices
 			.par_chunks(chunk_size)
 			.zip(workspace.pair_chunks[..num_chunks].par_iter_mut())
-			.for_each(|(chunk, local)| {
+			.zip(workspace.static_miss_chunks[..num_chunks].par_iter_mut())
+			.for_each(|((chunk, local), misses)| {
 				local.clear();
 				local.reserve(chunk.len() * 4);
+				misses.clear();
 				for &da in chunk {
 					query_broadphase_one(
 						da as usize,
@@ -915,6 +1000,9 @@ pub(crate) fn collect_broadphase_pairs(
 						slot_to_dense,
 						static_meta,
 						static_slot_to_dense,
+						static_query_cache,
+						static_cache_epoch,
+						misses,
 						non_static_handles,
 						storage,
 						static_bvh,
@@ -923,13 +1011,22 @@ pub(crate) fn collect_broadphase_pairs(
 					);
 				}
 			});
+		for misses in &mut workspace.static_miss_chunks[..num_chunks] {
+			for (da, handle, fat_aabb, hits) in misses.drain(..) {
+				let entry = &mut workspace.static_query_cache[da as usize];
+				entry.handle = handle;
+				entry.epoch = static_cache_epoch;
+				entry.fat_aabb = fat_aabb;
+				entry.hits = hits;
+			}
+		}
 		let total_len: usize = workspace.pair_chunks[..num_chunks].iter().map(Vec::len).sum();
 		workspace.pairs.reserve(total_len);
 		for chunk in &workspace.pair_chunks[..num_chunks] {
 			workspace.pairs.extend_from_slice(chunk);
 		}
 		if workspace.pairs.len() > 1 {
-			if workspace.pairs.len() >= 2048 {
+			if workspace.pairs.len() >= 8192 {
 				workspace.pairs.par_sort_unstable();
 			} else {
 				workspace.pairs.sort_unstable();
@@ -942,6 +1039,12 @@ pub(crate) fn collect_broadphase_pairs(
 	let slot_to_dense = &workspace.slot_to_dense;
 	let static_meta = &workspace.static_meta;
 	let static_slot_to_dense = &workspace.static_slot_to_dense;
+	let static_cache_epoch = workspace.static_cache_epoch;
+	if workspace.static_miss_chunks.is_empty() {
+		workspace.static_miss_chunks.push(Vec::new());
+	}
+	let misses = &mut workspace.static_miss_chunks[0];
+	misses.clear();
 	let active_indices = &workspace.active_indices;
 	workspace.pairs.reserve(active_indices.len() * 4);
 	for &da in active_indices {
@@ -951,12 +1054,22 @@ pub(crate) fn collect_broadphase_pairs(
 			slot_to_dense,
 			static_meta,
 			static_slot_to_dense,
+			&workspace.static_query_cache,
+			static_cache_epoch,
+			misses,
 			non_static_handles,
 			storage,
 			static_bvh,
 			dynamic_bvh,
 			&mut workspace.pairs,
 		);
+	}
+	for (da, handle, fat_aabb, hits) in misses.drain(..) {
+		let entry = &mut workspace.static_query_cache[da as usize];
+		entry.handle = handle;
+		entry.epoch = static_cache_epoch;
+		entry.fat_aabb = fat_aabb;
+		entry.hits = hits;
 	}
 	if workspace.pairs.len() > 1 {
 		workspace.pairs.sort_unstable();

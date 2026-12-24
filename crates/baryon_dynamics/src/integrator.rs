@@ -713,6 +713,58 @@ pub(crate) fn integrate_positions(storage: &mut BodyStorage, dt: f32, thread_cou
 	integrate_positions_slice(poses, motions_hot, masses_hot, masses_cold, states, dt);
 }
 
+#[cfg_attr(not(feature = "parallel"), allow(unused_variables))]
+pub(crate) fn integrate_positions_except(
+	storage: &mut BodyStorage,
+	skip_mask: &[bool],
+	dt: f32,
+	thread_count: usize,
+) {
+	let poses = &mut storage.poses;
+	let motions_hot = &storage.motions_hot;
+	let masses_hot = &mut storage.masses_hot;
+	let masses_cold = &storage.masses_cold;
+	let states = &mut storage.states;
+	let n = poses.len();
+
+	#[cfg(feature = "parallel")]
+	if thread_count > 1 && n >= PARALLEL_THRESHOLD && has_at_least_awake(states, PARALLEL_THRESHOLD) {
+		let chunk_size = n
+			.div_ceil(thread_count.max(1) * 4)
+			.max(MIN_PARALLEL_CHUNK_SIZE);
+		poses
+			.par_chunks_mut(chunk_size)
+			.zip(motions_hot.par_chunks(chunk_size))
+			.zip(masses_hot.par_chunks_mut(chunk_size))
+			.zip(masses_cold.par_chunks(chunk_size))
+			.zip(states.par_chunks_mut(chunk_size))
+			.zip(skip_mask.par_chunks(chunk_size))
+			.for_each(|(((((p_c, mh_c), mph_c), mpc_c), s_c), sk_c)| {
+				for i in 0..p_c.len() {
+					if sk_c[i] {
+						continue;
+					}
+					integrate_position_one(&mut p_c[i], &mh_c[i], &mut mph_c[i], &mpc_c[i], &mut s_c[i], dt);
+				}
+			});
+		return;
+	}
+
+	for i in 0..n {
+		if skip_mask[i] {
+			continue;
+		}
+		integrate_position_one(
+			&mut poses[i],
+			&motions_hot[i],
+			&mut masses_hot[i],
+			&masses_cold[i],
+			&mut states[i],
+			dt,
+		);
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;

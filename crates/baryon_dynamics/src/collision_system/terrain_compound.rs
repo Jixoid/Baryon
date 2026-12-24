@@ -270,12 +270,30 @@ fn accumulate_triangle_contact(
 	pose_conv: &Pose,
 	pose_tri_owner: &Pose,
 	is_trigger: bool,
+	query_aabb: &Aabb,
 	center_local: Vec3,
 	radius_sq: f32,
 	tri: &Triangle,
 	active_edges: u8,
 	slot: &mut PairContactSlot,
 ) {
+	// Fast triangle-vs-convex-AABB rejection in mesh-local space before plane/GJK/EPA tests.
+	let tri_min_x = tri.v0.x.min(tri.v1.x).min(tri.v2.x);
+	let tri_max_x = tri.v0.x.max(tri.v1.x).max(tri.v2.x);
+	if tri_max_x < query_aabb.min.x || tri_min_x > query_aabb.max.x {
+		return;
+	}
+	let tri_min_y = tri.v0.y.min(tri.v1.y).min(tri.v2.y);
+	let tri_max_y = tri.v0.y.max(tri.v1.y).max(tri.v2.y);
+	if tri_max_y < query_aabb.min.y || tri_min_y > query_aabb.max.y {
+		return;
+	}
+	let tri_min_z = tri.v0.z.min(tri.v1.z).min(tri.v2.z);
+	let tri_max_z = tri.v0.z.max(tri.v1.z).max(tri.v2.z);
+	if tri_max_z < query_aabb.min.z || tri_min_z > query_aabb.max.z {
+		return;
+	}
+
 	let e1 = tri.v1 - tri.v0;
 	let e2 = tri.v2 - tri.v0;
 	let n = e1.cross(e2);
@@ -285,6 +303,13 @@ fn accumulate_triangle_contact(
 	}
 	let plane_d = (center_local - tri.v0).dot(n);
 	if plane_d * plane_d > radius_sq * n_len_sq {
+		return;
+	}
+
+	// Exact bounding-sphere vs triangle early-out eliminates triangles whose infinite
+	// plane passes near the convex hull even when the triangle itself is separated.
+	let q_local = closest_point_on_triangle(center_local, tri.v0, tri.v1, tri.v2);
+	if (center_local - q_local).length_squared() > radius_sq {
 		return;
 	}
 
@@ -377,6 +402,7 @@ fn accumulate_capsule_triangle_contact(
 	let (seg_pt, tri_pt, intersects_interior) =
 		closest_point_segment_triangle(p0_local, p1_local, tri.v0, tri.v1, tri.v2, n);
 	if intersects_interior {
+		let inf_aabb = Aabb::new(Vec3::splat(f32::NEG_INFINITY), Vec3::splat(f32::INFINITY));
 		accumulate_triangle_contact(
 			h_conv,
 			h_tri_owner,
@@ -384,6 +410,7 @@ fn accumulate_capsule_triangle_contact(
 			pose_conv,
 			pose_tri_owner,
 			is_trigger,
+			&inf_aabb,
 			center_local,
 			bound_radius_sq,
 			tri,
@@ -809,6 +836,7 @@ fn dispatch_convex_vs_terrain_query(
 					pose_conv,
 					pose_tri_owner,
 					is_trigger,
+					query_aabb,
 					center_local,
 					radius_sq,
 					tri,
@@ -840,6 +868,14 @@ pub(super) fn process_mesh_collision(
 	let query_aabb =
 		compute_tight_local_query_aabb(&body_conv.collider.local_aabb, body_conv.pose, body_mesh.pose, 0.01);
 	let is_trigger = body_conv.collider.is_trigger || body_mesh.collider.is_trigger;
+
+	// Temporal coherence: test cached winning triangles first, record up to 4 active IDs,
+	// and skip already-tested IDs during the full BVH traversal.
+	let prev_count = old_opt.map_or(0, |o| (o.cached_tri_count as usize).min(4));
+	let prev_ids = old_opt.map_or([u32::MAX; 4], |o| o.cached_tri_ids);
+	let mut next_ids = [u32::MAX; 4];
+	let mut next_count = 0usize;
+
 	dispatch_convex_vs_terrain_query(
 		h_conv,
 		h_mesh,
@@ -849,12 +885,38 @@ pub(super) fn process_mesh_collision(
 		body_mesh.pose,
 		is_trigger,
 		&query_aabb,
-		|q, cb| mesh.query_triangles_with_edges(q, cb),
+		|q, cb| {
+			for &tid in &prev_ids[..prev_count] {
+				if let Some((bounds, tri, edges)) = mesh.triangle_bounds_with_edges(tid)
+					&& bounds.intersects(q)
+				{
+					cb(tri, edges);
+					if next_count < 4 {
+						next_ids[next_count] = tid;
+						next_count += 1;
+					}
+				}
+			}
+			mesh.query_triangles_with_edges_indexed(q, |tri_idx, tri, edges| {
+				if prev_ids[..prev_count].contains(&tri_idx) {
+					return;
+				}
+				cb(tri, edges);
+				if next_count < 4 {
+					next_ids[next_count] = tri_idx;
+					next_count += 1;
+				}
+			});
+		},
 		slot,
 	);
 
-	if let (Some(manifold), Some(old)) = (&mut slot.manifold, old_opt) {
-		manifold.inherit_impulses(old, PhysicsConstants::CONTACT_POINT_MATCH_RADIUS_SQ);
+	if let Some(manifold) = &mut slot.manifold {
+		manifold.cached_tri_ids = next_ids;
+		manifold.cached_tri_count = next_count as u8;
+		if let Some(old) = old_opt {
+			manifold.inherit_impulses(old, PhysicsConstants::CONTACT_POINT_MATCH_RADIUS_SQ);
+		}
 	}
 }
 
@@ -1440,6 +1502,7 @@ mod tests {
 			0b111,
 			&mut slot_analytic,
 		);
+		let inf_aabb = Aabb::new(Vec3::splat(f32::NEG_INFINITY), Vec3::splat(f32::INFINITY));
 		accumulate_triangle_contact(
 			h_a,
 			h_b,
@@ -1447,6 +1510,7 @@ mod tests {
 			&box_rec.pose,
 			&tri_pose,
 			false,
+			&inf_aabb,
 			box_pose.position,
 			4.0,
 			&tri,
@@ -1493,6 +1557,7 @@ mod tests {
 			0b111,
 			&mut cap_analytic,
 		);
+		let inf_aabb = Aabb::new(Vec3::splat(f32::NEG_INFINITY), Vec3::splat(f32::INFINITY));
 		accumulate_triangle_contact(
 			h_a,
 			h_b,
@@ -1500,6 +1565,7 @@ mod tests {
 			&cap_rec.pose,
 			&tri_pose,
 			false,
+			&inf_aabb,
 			cap_pose.position,
 			4.0,
 			&tri,

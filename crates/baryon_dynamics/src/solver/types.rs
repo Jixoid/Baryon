@@ -5,7 +5,9 @@ use super::coloring::{ColorBuckets, ColoringScratch};
 use super::contact::{
 	ContactBatch4Pool, ContactBatch8Pool, NgsBatch4, NgsBatch8,
 };
-use super::joints::PrecomputedJoint;
+#[cfg(feature = "parallel")]
+use super::contact::NgsManifold;
+use super::joints::{ConeTwistBatch4Pool, PrecomputedJoint};
 use crate::events::JointBreakEvent;
 use crate::joint::Joint;
 use baryon_core::{BodyHandle, BodyState, BodyType, JointHandle, LockAxis, MassPropsCold, MassPropsHot, Material, MotionHot, PhysicsConstants};
@@ -210,6 +212,31 @@ impl AtomicSolverPose {
 		*self.vals[1].get_mut() = pack_f32_pair(pose.position.z, pose.orientation.x);
 		*self.vals[2].get_mut() = pack_f32_pair(pose.orientation.y, pose.orientation.z);
 		*self.vals[3].get_mut() = pack_f32_pair(pose.orientation.w, 0.0);
+	}
+}
+
+#[cfg(feature = "parallel")]
+#[repr(align(64))]
+#[derive(Debug, Default)]
+pub(super) struct AtomicSolverInvInertia {
+	vals: [AtomicU64; 3],
+}
+
+#[cfg(feature = "parallel")]
+impl AtomicSolverInvInertia {
+	#[inline]
+	pub(super) fn load(&self) -> SymMat3 {
+		let (xx, yy) = unpack_f32_pair(self.vals[0].load(Ordering::Relaxed));
+		let (zz, xy) = unpack_f32_pair(self.vals[1].load(Ordering::Relaxed));
+		let (xz, yz) = unpack_f32_pair(self.vals[2].load(Ordering::Relaxed));
+		SymMat3 { xx, yy, zz, xy, xz, yz }
+	}
+
+	#[inline]
+	pub(super) fn store(&self, m: SymMat3) {
+		self.vals[0].store(pack_f32_pair(m.xx, m.yy), Ordering::Relaxed);
+		self.vals[1].store(pack_f32_pair(m.zz, m.xy), Ordering::Relaxed);
+		self.vals[2].store(pack_f32_pair(m.xz, m.yz), Ordering::Relaxed);
 	}
 }
 
@@ -530,6 +557,7 @@ pub(super) struct IslandWork {
 	pub(super) joints: Vec<(JointHandle, Joint)>,
 	pub(super) joint_indices: Vec<(usize, usize)>,
 	pub(super) precomputed_joints: Vec<PrecomputedJoint>,
+	pub(super) cone_twist_batches4: ConeTwistBatch4Pool,
 	pub(super) broken_events: Vec<JointBreakEvent>,
 	pub(super) cached_contacts: Vec<PrecomputedManifold>,
 	#[cfg(feature = "parallel")]
@@ -537,15 +565,27 @@ pub(super) struct IslandWork {
 	#[cfg(feature = "parallel")]
 	pub(super) atomic_poses: Vec<AtomicSolverPose>,
 	#[cfg(feature = "parallel")]
+	pub(super) atomic_inv_inertias: Vec<AtomicSolverInvInertia>,
+	#[cfg(feature = "parallel")]
 	pub(super) worker_batches8: Vec<ContactBatch8Pool>,
 	#[cfg(feature = "parallel")]
 	pub(super) worker_batches4: Vec<ContactBatch4Pool>,
 	#[cfg(feature = "parallel")]
 	pub(super) worker_bucket_ranges: Vec<Vec<WorkerBucketRange>>,
 	#[cfg(feature = "parallel")]
+	pub(super) worker_ngs_batches8: Vec<Vec<NgsBatch8>>,
+	#[cfg(feature = "parallel")]
+	pub(super) worker_ngs_batches4: Vec<NgsBatch4>,
+	#[cfg(feature = "parallel")]
+	pub(super) worker_ngs_bucket_ranges: Vec<Vec<WorkerBucketRange>>,
+	#[cfg(feature = "parallel")]
 	pub(super) tail_contacts: Vec<PrecomputedManifold>,
 	#[cfg(feature = "parallel")]
 	pub(super) worker_tail_ranges: Vec<(usize, usize)>,
+	#[cfg(feature = "parallel")]
+	pub(super) tail_ngs_manifolds: Vec<NgsManifold>,
+	#[cfg(feature = "parallel")]
+	pub(super) worker_ngs_tail_ranges: Vec<(usize, usize)>,
 	#[cfg(feature = "parallel")]
 	pub(super) ngs_pairs: Vec<NgsPair>,
 	pub(super) pcg_scratch: PcgScratch,
@@ -562,6 +602,7 @@ pub(super) struct IslandWork {
 	pub(super) perm: Vec<usize>,
 	pub(super) active_contact_count: usize,
 	pub(super) ngs_modified: bool,
+	pub(super) fused_vel_and_ngs: bool,
 	pub(super) last_vel_coloring_ms: f64,
 	pub(super) last_vel_color_buckets: usize,
 	pub(super) last_ngs_coloring_ms: f64,
@@ -579,6 +620,7 @@ impl IslandWork {
 		self.joints.clear();
 		self.joint_indices.clear();
 		self.precomputed_joints.clear();
+		self.cone_twist_batches4.clear();
 		self.broken_events.clear();
 		self.cached_contacts.clear();
 		self.scratch_bump
@@ -604,12 +646,22 @@ impl IslandWork {
 			for wr in &mut self.worker_bucket_ranges {
 				wr.clear();
 			}
+			for wb in &mut self.worker_ngs_batches8 {
+				wb.clear();
+			}
+			self.worker_ngs_batches4.clear();
+			for wr in &mut self.worker_ngs_bucket_ranges {
+				wr.clear();
+			}
 			self.tail_contacts.clear();
 			self.worker_tail_ranges.clear();
+			self.tail_ngs_manifolds.clear();
+			self.worker_ngs_tail_ranges.clear();
 		}
 		self.perm.clear();
 		self.active_contact_count = 0;
 		self.ngs_modified = false;
+		self.fused_vel_and_ngs = false;
 		self.last_vel_coloring_ms = 0.0;
 		self.last_vel_color_buckets = 0;
 		self.last_ngs_coloring_ms = 0.0;

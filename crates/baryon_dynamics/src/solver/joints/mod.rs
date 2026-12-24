@@ -3,6 +3,9 @@
 
 mod angular;
 mod linear;
+mod simd;
+
+pub(crate) use simd::ConeTwistBatch4Pool;
 
 use super::types::{Block2x2, SolverBody, SolverVel, apply_dir_impulse, pair_mut};
 use crate::events::JointBreakEvent;
@@ -39,6 +42,11 @@ impl PrecomputedSym3 {
 				has_inv: false,
 			}
 		}
+	}
+
+	#[inline]
+	pub(super) const fn inv_k_mat(&self) -> Mat3 {
+		self.inv_k
 	}
 
 	#[inline]
