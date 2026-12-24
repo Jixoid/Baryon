@@ -15,6 +15,7 @@ use core::hint::unlikely;
 #[cfg(feature = "parallel")]
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use rustc_hash::FxHashMap;
+use std::sync::{Mutex, PoisonError};
 
 pub(super) const WARM_START_JOINT_FACTOR: f32 = 0.95;
 pub(super) const WARM_START_CONTACT_FACTOR: f32 = 1.0;
@@ -549,7 +550,7 @@ pub(super) struct IslandWork {
 	pub(super) ngs_pairs: Vec<NgsPair>,
 	pub(super) pcg_scratch: PcgScratch,
 	pub(super) coloring_scratch: ColoringScratch,
-	pub(super) scratch_bump: Bump,
+	pub(super) scratch_bump: Mutex<Bump>,
 	pub(super) contact_colors: ColorBuckets,
 	pub(super) has_contact_colors: bool,
 	pub(super) batches8: ContactBatch8Pool,
@@ -580,7 +581,10 @@ impl IslandWork {
 		self.precomputed_joints.clear();
 		self.broken_events.clear();
 		self.cached_contacts.clear();
-		self.scratch_bump.reset();
+		self.scratch_bump
+			.get_mut()
+			.unwrap_or_else(PoisonError::into_inner)
+			.reset();
 		self.contact_colors.clear();
 		self.has_contact_colors = false;
 		self.batches8.clear();

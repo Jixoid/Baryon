@@ -268,7 +268,11 @@ pub(super) fn solve_single_island_positions_ngs(
 	}
 	work.ngs_modified = true;
 
-	let mut bump = core::mem::take(&mut work.scratch_bump);
+	let mut bump = core::mem::take(
+		work.scratch_bump
+			.get_mut()
+			.unwrap_or_else(std::sync::PoisonError::into_inner),
+	);
 	bump.reset();
 	{
 		let reused_contact_colors = work.has_contact_colors;
@@ -718,7 +722,10 @@ pub(super) fn solve_single_island_positions_ngs(
 		work.ngs_bucket_ranges = ngs_bucket_ranges;
 	}
 	bump.reset();
-	work.scratch_bump = bump;
+	*work
+		.scratch_bump
+		.get_mut()
+		.unwrap_or_else(std::sync::PoisonError::into_inner) = bump;
 }
 
 #[cfg(test)]

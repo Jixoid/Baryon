@@ -33,3 +33,8 @@ pub use world::{
 	SliceJointPolicy, SliceOptions, SliceResult, SolverProfile, StepProfile, TireModel, VehicleControl, WheelCastMode,
 	WheelDesc, WheelState, WindFieldDesc,
 };
+
+const _: () = {
+	const fn assert_send_sync<T: Send + Sync>() {}
+	assert_send_sync::<PhysicsWorld>();
+};
