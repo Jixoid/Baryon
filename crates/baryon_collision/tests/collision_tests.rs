@@ -597,3 +597,106 @@ fn terrain_overlap_and_sweep_as_first_shape_are_guarded() {
 	assert!(NarrowPhase::sweep_shape(&mesh, &Pose::IDENTITY, Vec3::Y, 2.0, &sphere, &Pose::IDENTITY).is_none());
 	assert!(NarrowPhase::sweep_shape(&hf, &Pose::IDENTITY, Vec3::Y, 2.0, &sphere, &Pose::IDENTITY).is_none());
 }
+
+#[test]
+fn gjk_distance_and_sweep_against_large_tilted_floor() {
+	let half = Vec3::new(37.7, 0.25, 29.9);
+	let sign = |i: i32, bit: i32| if i & bit == 0 { -1.0 } else { 1.0 };
+	let corners: Vec<Vec3> = (0..8)
+		.map(|i| half * Vec3::new(sign(i, 1), sign(i, 2), sign(i, 4)))
+		.collect();
+	let floor_box = Shape::Box { half_extents: half };
+	let floor_hull = Shape::convex_hull(corners);
+	let capsule = Shape::Capsule {
+		radius: 0.32,
+		height: 1.06,
+	};
+	let cylinder = Shape::Cylinder {
+		radius: 0.32,
+		half_height: 0.85,
+	};
+
+	let q = Quat::from_rotation_z(20f32.to_radians());
+	let floor_pose = Pose::new(q * Vec3::new(0.0, -0.25, 0.0), q);
+	for (name, shape, floor) in [
+		("capsule  / box ", &capsule, &floor_box),
+		("capsule  / hull", &capsule, &floor_hull),
+		("cylinder / box ", &cylinder, &floor_box),
+		("cylinder / hull", &cylinder, &floor_hull),
+	] {
+		let mut zero_distance = 0u32;
+		let mut false_hits = 0u32;
+		for ix in -40..=40 {
+			for iz in -40..=40 {
+				let pose = Pose::new(q * Vec3::new(ix as f32 * 0.531, 0.87, iz as f32 * 0.477), q);
+				let dist = NarrowPhase::gjk_distance(shape, &pose, floor, &floor_pose).0;
+				if dist == 0.0 {
+					zero_distance += 1;
+				}
+				if NarrowPhase::sweep_shape(shape, &pose, q * Vec3::X, 0.35, floor, &floor_pose).is_some() {
+					false_hits += 1;
+				}
+			}
+		}
+		assert!(
+			zero_distance == 0 && false_hits == 0,
+			"{name}: gjk_distance == 0: {zero_distance}, false sweep hits: {false_hits}"
+		);
+	}
+}
+
+#[test]
+fn sweep_down_onto_tilted_floor_and_triangle() {
+	let half = Vec3::new(37.7, 0.25, 29.9);
+	let floor_box = Shape::Box { half_extents: half };
+	let cylinder = Shape::Cylinder {
+		radius: 0.32,
+		half_height: 0.85,
+	};
+	let q = Quat::from_rotation_z(20f32.to_radians());
+	let floor_pose = Pose::new(q * Vec3::new(0.0, -0.25, 0.0), q);
+	let down = q * Vec3::NEG_Y;
+
+	let mut early_hits = 0u32;
+	let mut late_hits = 0u32;
+	let expected = 0.32_f32;
+	for ix in -25..=25 {
+		for iz in -25..=25 {
+			let pose = Pose::new(q * Vec3::new(ix as f32 * 0.531, 0.85 + expected, iz as f32 * 0.477), q);
+			let hit = NarrowPhase::sweep_shape(&cylinder, &pose, down, 1.0, &floor_box, &floor_pose)
+				.expect("downward cylinder sweep should hit floor");
+			if hit.distance < expected - 0.01 {
+				early_hits += 1;
+			} else if hit.distance > expected + 0.01 {
+				late_hits += 1;
+			}
+		}
+	}
+	assert!(
+		early_hits == 0 && late_hits == 0,
+		"cylinder downward sweep errors: early={early_hits}, late={late_hits}"
+	);
+
+	// Box sweeping down onto a tilted triangle
+	let tri = Shape::Triangle(Triangle::new(
+		Vec3::new(-5.0, 0.0, -5.0),
+		Vec3::new(5.0, 0.0, -5.0),
+		Vec3::new(0.0, 0.0, 5.0),
+	));
+	let tri_pose = Pose::new(Vec3::ZERO, q);
+	let b = Shape::Box {
+		half_extents: Vec3::new(0.4, 0.5, 0.4),
+	};
+	let mut tri_errors = 0u32;
+	for ix in -10..=10 {
+		for iz in -10..=10 {
+			let start = Pose::new(q * Vec3::new(ix as f32 * 0.11, 0.5 + expected, iz as f32 * 0.11), q);
+			let hit = NarrowPhase::sweep_shape(&b, &start, down, 1.0, &tri, &tri_pose)
+				.expect("downward box sweep should hit tilted triangle");
+			if (hit.distance - expected).abs() > 0.01 {
+				tri_errors += 1;
+			}
+		}
+	}
+	assert_eq!(tri_errors, 0, "box vs tilted triangle downward sweep errors: {tri_errors}");
+}

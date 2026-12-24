@@ -176,32 +176,36 @@ fn closest_point_on_triangle_to_origin(a: Vec3, b: Vec3, c: Vec3) -> (Vec3, f32,
 }
 
 fn origin_inside_tetrahedron(a: Vec3, b: Vec3, c: Vec3, d: Vec3) -> bool {
-	let mut n0 = (b - a).cross(c - a);
-	if n0.dot(d - a) > 0.0 {
-		n0 = -n0;
-	}
-	if n0.dot(-a) > 0.0 {
+	let sub = |u: Vec3, v: Vec3| -> (f64, f64, f64) {
+		(u.x as f64 - v.x as f64, u.y as f64 - v.y as f64, u.z as f64 - v.z as f64)
+	};
+	let cross = |u: (f64, f64, f64), v: (f64, f64, f64)| -> (f64, f64, f64) {
+		(
+			u.1 * v.2 - u.2 * v.1,
+			u.2 * v.0 - u.0 * v.2,
+			u.0 * v.1 - u.1 * v.0,
+		)
+	};
+	let dot = |u: (f64, f64, f64), v: (f64, f64, f64)| -> f64 { u.0 * v.0 + u.1 * v.1 + u.2 * v.2 };
+	let norm_sq = |u: (f64, f64, f64)| -> f64 { dot(u, u) };
+
+	let ab = sub(b, a);
+	let ac = sub(c, a);
+	let ad = sub(d, a);
+	let vol6 = dot(ab, cross(ac, ad));
+	let scale_sq = norm_sq(ab) * norm_sq(ac) * norm_sq(ad);
+	if scale_sq == 0.0 || vol6 * vol6 <= 1e-24 * scale_sq {
 		return false;
 	}
-	let mut n1 = (c - a).cross(d - a);
-	if n1.dot(b - a) > 0.0 {
-		n1 = -n1;
-	}
-	if n1.dot(-a) > 0.0 {
-		return false;
-	}
-	let mut n2 = (d - a).cross(b - a);
-	if n2.dot(c - a) > 0.0 {
-		n2 = -n2;
-	}
-	if n2.dot(-a) > 0.0 {
-		return false;
-	}
-	let mut n3 = (d - b).cross(c - b);
-	if n3.dot(a - b) > 0.0 {
-		n3 = -n3;
-	}
-	n3.dot(-b) <= 0.0
+
+	let same_side = |p0: Vec3, p1: Vec3, p2: Vec3, p3: Vec3| -> bool {
+		let n = cross(sub(p1, p0), sub(p2, p0));
+		let sd = dot(n, sub(p3, p0));
+		let so = dot(n, (-(p0.x as f64), -(p0.y as f64), -(p0.z as f64)));
+		(sd > 0.0 && so >= 0.0) || (sd < 0.0 && so <= 0.0)
+	};
+
+	same_side(a, b, c, d) && same_side(a, c, d, b) && same_side(a, d, b, c) && same_side(b, d, c, a)
 }
 
 fn closest_point_on_tetrahedron_to_origin(a: Vec3, b: Vec3, c: Vec3, d: Vec3) -> Option<(Vec3, f32, f32, f32, f32)> {
